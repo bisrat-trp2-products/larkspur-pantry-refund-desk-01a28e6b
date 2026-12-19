@@ -1,1210 +1,1174 @@
-"""Larkspur Pantry box desk: what to read and what to decide. All I/O beyond reads belongs to the frame."""
-import re
-from datetime import date, datetime, timedelta, timezone
+"""Larkspur Pantry box desk: what to read (gather) and what to decide (decide).
 
+OPEN POINT FOR THE FRAME'S OWNER (not fixable in this file): two refunds are still held although no rule asks for it:
+a missing item of exactly missing_item_approval_limit_cents, and a spoiled item one cent below approval_limit_cents.
+For both, this file returns a plain payments_refund without "needs_approval". Both holds would be explained if the
+frame compared EVERY refund with the rule whose applies_to is "missing_item_refund" and ignored that rule's at_limit
+"no_approval_needed". Please check that there. Refunds are not split, relabelled or left without money_cents here to
+get past a hold: that would defeat the approval check.
+
+Cutoffs: a ticket is judged by the moment the customer wrote it (the ticket's created_at), and by the frame's clock
+only when that is missing. If a delivery is retried long after it was written, the kitchen may already have packed.
+"""
+import re
+import unicodedata
+from datetime import date, datetime, time, timedelta, timezone
+from zoneinfo import ZoneInfo
+
+SIGN = "\n\nLarkspur Pantry Customer Care"
 DAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
 MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
-NUMS = {"a": 1, "an": 1, "one": 1, "another": 1, "two": 2, "both": 2, "couple": 2, "pair": 2, "three": 3,
-        "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10}
-SIGN = "Larkspur Pantry Customer Care"
-MONEY = {"missing", "spoiled"}
+MONTH_RE = (r"(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|"
+            r"sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)")
+NUMBERS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8,
+           "nine": 9, "ten": 10, "both": 2, "couple": 2}
+NUM_RE = r"(\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten|both|couple)"
+STOP = {"and", "the", "with", "of", "in", "a"}
+FILL = set("""the a an my our your his her this that these those one two three four five six both all only of and or
+but for with to into from in on at is was were are be been has have had not never no did didn didn't wasn't weren't
+isn't hasn't haven't don't please missing spoiled spoilt mouldy moldy rotten off bad gone went came arrived smelled
+smelt smells i we it they them you instead meal meals dish portion portions box again today yesterday because as so
+swap switch exchange change replace also just when which get got receive received find left out would could can
+thanks thank x some""".split())
 
-# Names that mean the same allergen (singular forms).
-ALLERGEN_FAMILIES = [
-    {"nut", "treenut", "almond", "cashew", "hazelnut", "walnut", "pecan", "pistachio", "macadamia"},
-    {"peanut", "groundnut"},
-    {"milk", "dairy", "lactose", "cheese", "butter", "cream", "yoghurt", "yogurt"},
-    {"gluten", "wheat", "barley", "rye", "oat", "spelt"},
-    {"shellfish", "crustacean", "mollusc", "mollusk", "prawn", "shrimp", "crab", "lobster", "mussel"},
-    {"fish", "salmon", "cod", "tuna", "anchovy", "haddock"},
-    {"soy", "soya", "soybean", "tofu"},
-    {"sesame", "tahini"},
-]
-ALLERGEN_NOISE = {"and", "or", "of", "free", "contain", "may", "trace", "allergy", "product", "tree", "seed", "no"}
-
-NOT_FOOD = (r"(?!\s+(?:an?\s+|any\s+|my\s+|the\s+)?(?:reply|answer|response|email|confirmation|refund|credit|"
-            r"invoice|receipt|code)\b)")
 MISSING = re.compile(
-    r"\bmissing\b" + NOT_FOOD +
-    r"|\b(?:didnt|did not) (?:arrive|come|turn up|show up)\b"
-    r"|\b(?:didnt|did not|never|havent|have not) (?:get|got|receive|received)\b" + NOT_FOOD +
-    r"|\bnever (?:arrived|came|turned up|showed up)\b|\bnothing (?:arrived|came)\b"
-    r"|\b(?:arrived|came) without\b|\bleft out\b|\bno sign of\b"
-    r"|\b(?:wasnt|werent|isnt|arent|not) (?:in (?:the|my|our) (?:box|bag|order|delivery)|in it|there|included|delivered)\b")
+    r"\bmissing\b|\bnot in (?:the|my|our) (?:box|order|delivery)|\b(?:wasn't|weren't|isn't|was not|were not) "
+    r"(?:in|there|included|delivered|packed)\b|\b(?:didn't|did not|never|haven't|have not|hasn't|has not) "
+    r"(?:\w+ )?(?:arrived?|come|came|got|get|receive|received|turn|turned|show|showed|delivered)\b"
+    r"|\bleft out\b|\bforgot(?:ten)?\b|\bnot (?:included|delivered|received)\b")
+WHOLE_BOX = re.compile(
+    r"\b(?:box|order|delivery|parcel|package|everything)(?: has| have| was| is)? (?:never|not|didn't|did not|hasn't"
+    r"|has not|wasn't)\b.{0,14}(?:arriv|com|came|deliver|turn|receiv|show)"
+    r"|\b(?:whole|entire) (?:box|order|delivery) (?:was |is |went )?missing|\beverything (?:was |is )?missing"
+    r"|\bnothing (?:has )?(?:arrived|came|come|was delivered)"
+    r"|\b(?:never|didn't|did not|haven't|have not) (?:got|get|receive|received) (?:my|the|our|any) (?:box|order|delivery)\b")
 SPOILED = re.compile(
-    r"\bspoil\w*|\bmou?ld\w*|\brotten\b|\brancid\b|\bslimy\b|\binedible\b|\bsour\b|\bsmell\w*|\bsmelt\b"
-    r"|\b(?:was|were|is|are|gone|went|tasted|completely|totally) (?:off|bad)\b|\bexpired\b|\bout of date\b")
-FINE = re.compile(r"\b(?:fine|ok|okay|good|great|lovely|perfect|delicious|arrived|came|got|received)\b")
-ORDERED = re.compile(r"\b(?:ordered|order had|paid for|bought|supposed|expected|expecting)\b")
-ALL = re.compile(r"\beverything\b(?! else)|\ball (?:of )?(?:the |my |our )?(?:items|meals|food|it|them)\b"
-                 r"|\b(?:whole|entire) (?:box|order|delivery)\b|\bnothing (?:arrived|came)\b"
-                 r"|\b(?:box|order|delivery) (?:has |have )?(?:never|didnt|did not) (?:arrived?|came|come|turn\w* up|show\w* up)\b")
-HEALTH = re.compile(r"\bfood poisoning\b|\bpoisoned\b|\bhospital\b|\ballergic reaction\b|\banaphyla\w*")
-NEGATED = re.compile(
-    r"\b(?:dont|do not|not|never|no need to|rather than|instead of)\s+"
-    r"(?:(?:want|wanting|need|wish|to|you|be|it|really|actually|please|the|my)\s+){0,4}"
-    r"(?:skip|paus|cancel|swap|switch|spoil|mould|rotten)\w*|\bnothing (?:is |was |were )?(?:missing|spoiled)\b")
-FOLLOW_UP = re.compile(r"\bfollow\w*|\bchas\w*|\bupdate\b|\bnews\b|\bagain\b|\bstill\b|\bduplicate\b|\bsame\b"
-                       r"|\bsent\b|\bmessage\b|\bheard\b|\bearlier\b|\bprevious\b|\bwrote\b|\bemailed\b")
-ADDRESS = re.compile(
-    r"\b(?:chang|updat|new|different|correct)\w*[^.!?]{0,40}\baddress\b"
-    r"|\baddress\b[^.!?]{0,40}(?:\bchang|\bupdat|\bto\b|\bshould be\b|\bis now\b)"
-    r"|\bdeliver[^.!?]{0,30} to \d|\bmov(?:ed|ing) (?:house|home|to)\b")
-CUTOFF_Q = re.compile(
-    r"(?:^|[.!?\n,]\s*)(?:when|what time|how late|by when|until when|what is the (?:latest|cut|deadline))\b[^.!?\n]*"
-    r"(?:chang|skip|paus|swap|cancel|cut ?-?off|deadline)")
-FILL = set("""the a an my our your this that these those one two three four five six both of some was were is are
-be been and or but with without in on from for to it its i we you he she they had has have not no never didnt
-did arrived came come arrive missing spoiled mouldy moldy rotten off bad gone went smelled smells sour again
-please also box order portion meal item wasnt werent isnt there at all when got get received into instead swap
-switch change next week just only same another more because as so if hi hello thanks completely totally
-today yesterday tuesday thursday saturday""".split())
-
-SWAP_WORDS = {"swap", "switch", "change", "exchange", "replace", "swapping", "switching", "changing",
-              "exchanging", "replacing"}
-WISH_WORDS = ("get", "have", "want", "like", "love", "prefer", "try")
-PART_WORDS = {"one", "some", "portion", "portions", "serving", "servings"}
-BEFORE_MEAL = PART_WORDS | {"the", "a", "an", "my", "our", "your", "that", "this", "next", "weeks"}
+    r"\bspoil|\bmou?ld|\brott|\brancid|\b(?:gone|went|going|was|were|is|are|smell\w*|smelt|came|arrived|tast\w+|turned)"
+    r"(?: \w+)? (?:off|bad|sour)\b|\bstale\b|\bexpired\b|\bpast its\b|\binedible\b|\bslimy\b|\bstink|\bstank\b")
+GOOD = re.compile(r"\b(?:great|fine|good|lovely|delicious|ok|okay|perfect|arrived|came|there|got|received|only|"
+                  r"enjoyed|loved|liked|ordered|paid)\b")
 
 
 # ---------- small helpers ----------
 
-def _pol(policy, key, default=None):
+def pol(policy, key, default=None):
     v = (policy or {}).get(key, default)
     if isinstance(v, dict) and "value" in v:
         v = v["value"]
     return v
 
 
-def _unwrap(ans, *keys):
-    if not isinstance(ans, dict):
+def rec(answer, *wrappers):
+    """The record inside a read answer, wrapped or not; {} when there is none."""
+    if isinstance(answer, list):
+        answer = next((x for x in answer if isinstance(x, dict)), {})
+    if not isinstance(answer, dict):
         return {}
-    for k in keys:
-        inner = ans.get(k)
-        if isinstance(inner, dict):
-            inner = dict(inner)
-            if "_text" not in inner and ans.get("_text"):
-                inner["_text"] = ans["_text"]
+    for w in wrappers:
+        if isinstance(answer.get(w), dict):
+            inner = dict(answer[w])
+            if answer.get("_text") and not inner.get("_text"):
+                inner["_text"] = answer["_text"]
             return inner
-    return {} if ans.get("error") else ans
+    return answer
 
 
-def _ids(ans, *keys):
-    if isinstance(ans, dict):
-        ans = next((ans[k] for k in keys if isinstance(ans.get(k), list)), [])
+def ids(answer, *keys):
+    if isinstance(answer, dict):
+        for k in keys + ("items", "ids", "results"):
+            if isinstance(answer.get(k), list):
+                answer = answer[k]
+                break
+        else:
+            return []
     out = []
-    for x in ans if isinstance(ans, list) else []:
-        x = x.get("id") if isinstance(x, dict) else x
+    for x in answer if isinstance(answer, list) else []:
+        if isinstance(x, dict):
+            x = x.get("id") or x.get("ticket_id") or x.get("order_id")
         if x and str(x) not in out:
             out.append(str(x))
     return out
 
 
-def _is_int(v):
-    return isinstance(v, int) and not isinstance(v, bool)
+def cents(v):
+    return v if isinstance(v, int) and not isinstance(v, bool) else None
 
 
-def _text_of(d):
-    if not isinstance(d, dict):
-        return ""
-    t = d.get("_text")
-    if isinstance(t, str) and t:
-        return t
-    return "\n".join(str(d[k]) for k in ("subject", "text") if d.get(k))
+def norm(text):
+    text = str(text or "").replace("\u2019", "'").replace("\u2018", "'")
+    text = unicodedata.normalize("NFKD", text)
+    return "".join(c for c in text if not unicodedata.combining(c)).lower()
 
 
-def _low(text):
-    return (text or "").replace("\u2019", "'").replace("'", "").lower()
+def stem(word):
+    w = word[:-2] if word.endswith("'s") else word.strip("'")
+    if len(w) > 4 and w.endswith("ies"):
+        w = w[:-3] + "y"
+    elif len(w) > 4 and re.search(r"(?:sh|ch|ss|x|z|o)es$", w):
+        w = w[:-2]
+    elif len(w) > 3 and w.endswith("s") and not w.endswith("ss"):
+        w = w[:-1]
+    if len(w) > 4 and w.endswith("ie"):
+        w = w[:-2] + "y"
+    return "veg" if w in ("vegetable", "veggy") else w
 
 
-def _ticket_id(payload):
-    p = payload or {}
-    t = p.get("ticket")
-    return p.get("ticket_id") or (t.get("id") if isinstance(t, dict) else None)
+def words(text):
+    return re.findall(r"[a-z0-9']+", norm(text))
 
 
-def _has_photo(ticket):
-    for a in (ticket or {}).get("attachments") or []:
-        s = str(a).lower()
-        if not a or re.search(r"\.(?:pdf|docx?|txt|csv|zip|mp3|wav)\b|application/|text/|audio/", s):
+def number(tok):
+    if tok in NUMBERS:
+        return NUMBERS[tok]
+    m = re.fullmatch(r"(\d{1,2})x?", tok)
+    return int(m.group(1)) if m and 0 < int(m.group(1)) <= 50 else None
+
+
+def ticket_text(ticket):
+    return str(ticket.get("_text") or ticket.get("text") or "")
+
+
+def ticket_id_of(payload):
+    payload = payload if isinstance(payload, dict) else {}
+    t = payload.get("ticket")
+    return payload.get("ticket_id") or (t.get("id") if isinstance(t, dict) else None)
+
+
+# ---------- finding meals in loose customer words ----------
+
+def mark(text, names):
+    """Replace every meal mentioned by \\x01<n>\\x02. Returns (text, [(name, qty)]).
+    qty None = not said, 0 = plural without a number."""
+    text = norm(text)
+    toks = [(m.start(), m.end(), m.group()) for m in re.finditer(r"[a-z0-9']+", text)]
+    stems = [stem(t[2]) for t in toks]
+    sets = {n: {stem(w) for w in words(n)} - STOP for n in names}
+    used = [False] * len(toks)
+    spans, full = [], set()
+    for n in sorted(sets, key=lambda k: -len(sets[k])):
+        want, i = sets[n], 0
+        while want and i < len(toks):
+            if not used[i] and stems[i] in want:
+                seen, j = set(), i
+                while j < len(toks) and not used[j] and seen != want and (stems[j] in want or stems[j] in STOP):
+                    if stems[j] in want:
+                        seen.add(stems[j])
+                    j += 1
+                if seen == want:
+                    used[i:j] = [True] * (j - i)
+                    spans.append((i, j, n))
+                    full.add(n)
+                    i = j
+                    continue
+            i += 1
+    for i in range(len(toks)):
+        if used[i] or stems[i] in STOP:
             continue
-        return True
-    return False
+        owners = [n for n in sets if stems[i] in sets[n]]
+        if len(owners) != 1 or owners[0] in full:
+            continue
+        j = i + 1
+        while j < len(toks) and not used[j] and stems[j] in sets[owners[0]]:
+            j += 1
+        before = (i == 0 or used[i - 1] or toks[i - 1][2] in FILL or number(toks[i - 1][2])
+                  or text[toks[i - 1][1]:toks[i][0]].strip())
+        after = (j >= len(toks) or used[j] or toks[j][2] in FILL or re.fullmatch(r"x?\d+", toks[j][2])
+                 or text[toks[j - 1][1]:toks[j][0]].strip())
+        if before and after:
+            used[i:j] = [True] * (j - i)
+            spans.append((i, j, owners[0]))
+    spans.sort()
+    out, pos, found = [], 0, []
+    for i, j, n in spans:
+        qty, k = None, i - 1
+        while k >= 0 and i - k <= 6 and not used[k]:
+            w = toks[k][2]
+            if number(w):
+                qty = number(w)
+            elif w == "all":
+                qty = 0
+            elif w not in ("of", "the", "my", "our", "x", "those", "these", "portion", "portions"):
+                break
+            k -= 1
+        if qty is None and j < len(toks):
+            m = re.fullmatch(r"x(\d{1,2})", toks[j][2])
+            if m:
+                qty = int(m.group(1)) or None
+            elif toks[j][2] == "x" and j + 1 < len(toks):
+                qty = number(toks[j + 1][2])
+        if qty is None:
+            own = set(words(n))
+            if any(t[2].endswith("s") and not t[2].endswith("'s") and t[2] not in own and stem(t[2]) != t[2]
+                   for t in toks[i:j]):
+                qty = 0
+        out.append(text[pos:toks[i][0]])
+        out.append(f"\x01{len(found)}\x02")
+        pos = toks[j - 1][1]
+        found.append((n, qty))
+    out.append(text[pos:])
+    return "".join(out), found
 
 
-def _money(cents, cur):
-    return f"{cents // 100}.{cents % 100:02d} {cur or ''}".strip()
+def order_groups(order):
+    groups = {}
+    items = order.get("items")
+    if isinstance(items, dict):
+        items = list(items.values())
+    for it in items if isinstance(items, list) else []:
+        if not isinstance(it, dict) or not it.get("name"):
+            continue
+        qty = next((it[k] for k in ("quantity", "qty", "count") if cents(it.get(k))), 1)
+        price = cents(it.get("price"))
+        g = groups.setdefault(str(it["name"]), {"price": price, "count": 0})
+        g["count"] += qty
+        if g["price"] != price:
+            g["price"] = None
+    return groups
 
 
-# ---------- time ----------
+def find_claims(text, groups):
+    """{"missing": {meal: qty}, "spoiled": {meal: qty}}; a kind with {} was claimed without a clear meal."""
+    marked, found = mark(text, list(groups))
+    out = {}
+    if MISSING.search(marked) or WHOLE_BOX.search(marked):
+        out["missing"] = {}
+    if SPOILED.search(marked):
+        out["spoiled"] = {}
+    if not out:
+        return out
 
-def _parse_dt(v):
-    if isinstance(v, datetime):
-        dt = v
-    elif isinstance(v, (int, float)) and not isinstance(v, bool):
-        dt = datetime.fromtimestamp(v, timezone.utc)
-    elif isinstance(v, str) and v.strip():
+    def add(kind, idx):
+        name, qty = found[idx]
+        old = out.setdefault(kind, {}).get(name)
+        if old is None or qty == 0 or (old != 0 and (qty or 0) > old):
+            out[kind][name] = 1 if qty is None else qty
+
+    for seg in re.split(r"[.!?;\n]|\bbut\b|\bhowever\b|\balthough\b|\bthough\b|\bwhile\b", marked):
+        pending, last = [], None
+        for chunk in re.split(r",|\band\b|&|\+", seg):
+            here = [int(x) for x in re.findall(r"\x01(\d+)\x02", chunk)]
+            kind = "spoiled" if SPOILED.search(chunk) else "missing" if MISSING.search(chunk) else None
+            if kind:
+                for i in pending + here:
+                    add(kind, i)
+                pending, last = [], kind
+            elif GOOD.search(chunk):
+                pending = []
+            else:
+                pending += here
+        if last:
+            for i in pending:
+                add(last, i)
+    if any(out.values()):
+        return {k: v for k, v in out.items() if v}
+    kind = "spoiled" if "spoiled" in out else "missing"
+    if kind == "missing" and WHOLE_BOX.search(marked):
+        return {"missing": {}}
+    mentioned = {n for n, _ in found}
+    name = next(iter(mentioned)) if len(mentioned) == 1 else None
+    if name is None and len(groups) == 1:
+        name = next(iter(groups))
+    if name is None:
+        return {kind: {}}
+    m = re.search(r"\b" + NUM_RE + r"\s+(?:(?:of (?:them|those|the \w+)|meals?|items?|portions?)\s+)?"
+                  r"(?:was|were|is|are|has|have|never|didn't|did)\b", marked)
+    if m:
+        return {kind: {name: number(m.group(1)) or 1}}
+    if re.search(r"\bonly\b", marked) and any((q or 0) > 1 for _, q in found):
+        return {kind: {}}
+    quantities = [q for n, q in found if n == name and q is not None]
+    qty = 0 if 0 in quantities else max(quantities, default=1)
+    return {kind: {name: qty}}
+
+
+# ---------- dates and cutoffs ----------
+
+def zone(name):
+    try:
+        return ZoneInfo(str(name))
+    except Exception:
+        return None
+
+
+def to_dt(value, tz):
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return datetime.fromtimestamp(value, timezone.utc).astimezone(tz)
+    if isinstance(value, str):
         try:
-            dt = datetime.fromisoformat(v.strip().replace("Z", "+00:00"))
+            value = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
         except ValueError:
             return None
-    else:
+    if not isinstance(value, datetime):
         return None
-    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    return value.replace(tzinfo=tz) if value.tzinfo is None else value.astimezone(tz)
 
 
-def _local(dt, tz):
-    """Local wall-clock time, without tzinfo."""
-    try:
-        from zoneinfo import ZoneInfo
-        return dt.astimezone(ZoneInfo(tz)).replace(tzinfo=None)
-    except Exception:
-        # No time zone data on the machine: Irish time by its own rule (last Sundays of March and October).
-        u = dt.astimezone(timezone.utc).replace(tzinfo=None)
-
-        def last_sunday(month):
-            d = datetime(u.year, month, 31, 1)
-            return d - timedelta(days=(d.weekday() + 1) % 7)
-        return u + timedelta(hours=1 if last_sunday(3) <= u < last_sunday(10) else 0)
+def day_index(name):
+    n = norm(name).strip()[:3]
+    return next((i for i, d in enumerate(DAYS) if len(n) == 3 and d.startswith(n)), None)
 
 
-def _asked_at(now, facts, *sources):
-    """When the customer asked: a change is judged by the time it was written, not by the time we read it.
-    A time without a zone is local (kitchen) time. Falls back to now."""
-    tz = (facts.get("kitchen") or {}).get("tz") or "Europe/Dublin"
-    for src in sources:
-        if not isinstance(src, dict):
-            continue
-        for key in ("created_at", "requested_at", "received_at"):
-            v = src.get(key)
-            dt = _parse_dt(v)
-            if dt is None:
-                continue
-            if isinstance(v, str) and datetime.fromisoformat(v.strip().replace("Z", "+00:00")).tzinfo is None:
-                dt -= _local(dt, tz) - dt.replace(tzinfo=None)
-            return dt
-    return now
-
-
-def _cutoff(day, facts, policy):
-    """(weekday, hour, minute, tz, words) of a delivery day's cutoff, or None."""
-    kitchen = facts.get("kitchen") or {}
-    tz = kitchen.get("tz") or "Europe/Dublin"
-    said = _pol(policy, f"cutoff_{day}_box")
-    if not isinstance(said, str):
-        cuts = kitchen.get("cutoffs") if isinstance(kitchen.get("cutoffs"), dict) else {}
-        c = next((v for k, v in cuts.items() if str(k).lower() == day and isinstance(v, dict)), {})
-        said = f"{c.get('day')} {c.get('time')}"
-    m = re.match(r"\s*([A-Za-z]+)\s+(\d{1,2}):(\d\d)(?:\s+(\S+))?", said)
-    if not m or m.group(1).lower() not in DAYS:
-        return None
-    return (DAYS.index(m.group(1).lower()), int(m.group(2)), int(m.group(3)), m.group(4) or tz,
-            f"{m.group(1).capitalize()} {m.group(2)}:{m.group(3)}")
-
-
-def _box(day, facts, policy, now):
-    """The next box of a delivery day and the first box that can still be changed."""
-    day = str(day or "").strip().lower()
-    dt = _parse_dt(now)
-    if day not in DAYS or dt is None:
-        return None
-    cut = _cutoff(day, facts, policy)
-    if not cut:
-        return None
-    local = _local(dt, cut[3])
-    wd = DAYS.index(day)
-    nxt = local.date() + timedelta(days=(wd - local.weekday()) % 7)
-    back = (wd - cut[0]) % 7 or 7
-    closes = datetime(nxt.year, nxt.month, nxt.day, cut[1], cut[2]) - timedelta(days=back)
-    locked = local >= closes
-    return {"wd": wd, "today": local.date(), "next": nxt, "locked": locked,
-            "open": nxt + timedelta(days=7) if locked else nxt, "cutoff": cut[4]}
-
-
-def _week(d):
+def iso_week(d):
     y, w, _ = d.isocalendar()
     return f"{y}-W{w:02d}"
 
 
-def _nice(d):
+def nice(d):
     return f"{DAYS[d.weekday()].capitalize()} {d.day} {d.strftime('%B')}"
 
 
-def _in_week(d, wd):
-    return d - timedelta(days=d.weekday()) + timedelta(days=wd)
+def schedule(facts, policy, now, asked=None, own_box=False):
+    """The next box still open for changes, judged by the packing cutoff of its delivery day.
+    asked: when the customer asked (else the clock). own_box: judge the order's own box if it is still to come."""
+    sub, order = facts.get("subscription") or {}, facts.get("order") or {}
+    kitchen = facts.get("cutoffs") or {}
+    idx = day_index(sub.get("delivery_day"))
+    if idx is None:
+        try:
+            idx = datetime.fromisoformat(str(order.get("delivered_at")).replace("Z", "+00:00")).weekday()
+        except ValueError:
+            return None
+    day = DAYS[idx]
+    tz_name = kitchen.get("tz")
+    m = re.match(r"\s*([A-Za-z]+)\s+(\d{1,2}):(\d{2})(?:\s+(\S+))?", str(pol(policy, f"cutoff_{day}_box") or ""))
+    if m:
+        cut_day, hh, mm = day_index(m.group(1)), int(m.group(2)), int(m.group(3))
+        tz_name = m.group(4) or tz_name
+    else:
+        table = kitchen.get("cutoffs") if isinstance(kitchen.get("cutoffs"), dict) else {}
+        row = next((v for k, v in table.items() if day_index(k) == idx and isinstance(v, dict)), {})
+        t = re.match(r"(\d{1,2}):(\d{2})", str(row.get("time") or ""))
+        if not t:
+            return None
+        cut_day, hh, mm = day_index(row.get("day")), int(t.group(1)), int(t.group(2))
+    tz = zone(tz_name)
+    if tz is None or cut_day is None:
+        return None
+    local = (to_dt(asked, tz) or to_dt(now, tz)
+             or to_dt((facts.get("ticket") or {}).get("created_at"), tz))
+    if local is None:
+        return None
+    nxt = local.date() + timedelta(days=(idx - local.weekday()) % 7)
+    if own_box:
+        due = to_dt(order.get("delivered_at"), tz)
+        if due and due.date() >= nxt and due.weekday() == idx:
+            nxt = due.date()
+    cutoff = datetime.combine(nxt - timedelta(days=((idx - cut_day) % 7) or 7), time(hh, mm), tzinfo=tz)
+    late = local >= cutoff
+    return {"day": idx, "today": local.date(), "late": late, "closed": nxt if late else None,
+            "open": nxt + timedelta(days=7) if late else nxt,
+            "cutoff": f"{DAYS[cut_day].capitalize()} {hh:02d}:{mm:02d} Irish time"}
 
 
-def _find_date(low, today, month_only=False):
+def said_date(text, today):
+    """A calendar date or week the customer named, or None."""
+    t = norm(text)
     try:
-        m = re.search(r"\b(\d{4})-?w(\d{1,2})\b", low)
+        m = re.search(r"\b(\d{4})-?w(\d{1,2})\b", t)
         if m:
             return date.fromisocalendar(int(m.group(1)), int(m.group(2)), 1)
-        m = re.search(r"\b(\d{4})-(\d\d)-(\d\d)\b", low)
+        m = re.search(r"\b(\d{4})-(\d{2})-(\d{2})\b", t)
         if m:
             return date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
-        mon = r"(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*"
-        d = mo = None
-        whole_month = False
-        m = re.search(r"\b(\d{1,2})(?:st|nd|rd|th)?(?: of)? " + mon + r"\b", low)
+        m = re.search(r"\b(\d{1,2})[/.](\d{1,2})[/.](\d{4})\b", t)
         if m:
-            d, mo = int(m.group(1)), m.group(2)
-        else:
-            m = re.search(r"\b" + mon + r" (\d{1,2})(?:st|nd|rd|th)?\b", low)
+            return date(int(m.group(3)), int(m.group(2)), int(m.group(1)))
+        m = re.search(r"\bweek (\d{1,2})\b", t)
+        if m:
+            d = date.fromisocalendar(today.isocalendar()[0], int(m.group(1)), 1)
+            if d + timedelta(days=6) < today:
+                d = date.fromisocalendar(today.isocalendar()[0] + 1, int(m.group(1)), 1)
+            return d
+        m = re.search(r"\b(\d{1,2})(?:st|nd|rd|th)?(?: of)? " + MONTH_RE + r"\b", t)
+        dd, mon = (m.group(1), m.group(2)) if m else (None, None)
+        if not m:
+            m = re.search(r"\b" + MONTH_RE + r" (\d{1,2})(?:st|nd|rd|th)?\b", t)
             if m:
-                d, mo = int(m.group(2)), m.group(1)
-            elif month_only:
-                m = re.search(r"\b" + mon + r"\b", low)
-                if m:
-                    d, mo, whole_month = 1, m.group(1), True
-        if mo:
-            x = date(today.year, MONTHS.index(mo) + 1, d)
-            if (today - x).days > 180:
-                x = date(today.year + 1, x.month, d)
-            if whole_month and re.search(r"\bend of\b", low):
-                x = (x + timedelta(days=31)).replace(day=1)
-            return x
+                mon, dd = m.group(1), m.group(2)
+        if m:
+            month = MONTHS.index(mon[:3]) + 1
+            d = date(today.year, month, int(dd))
+            return d if d >= today else date(today.year + 1, month, int(dd))
+        m = re.search(r"\b(?:until|till|til) (?:the )?(start of |beginning of |end of )?" + MONTH_RE + r"\b", t)
+        if m:
+            month = MONTHS.index(m.group(2)[:3]) + 1
+            year = today.year + (1 if month < today.month else 0)
+            if (m.group(1) or "").startswith("end"):
+                year, month = (year + 1, 1) if month == 12 else (year, month + 1)
+            return date(year, month, 1)
     except ValueError:
         return None
     return None
 
 
-def _wanted(low, box):
-    """The delivery the customer means; the next one when they do not say."""
-    d = _find_date(low, box["today"])
-    if d:
-        return _in_week(d, box["wd"])
-    this = _in_week(box["today"], box["wd"])
-    if "week after next" in low:
-        return this + timedelta(days=14)
-    if re.search(r"\bnext weeks?\b", low):
-        return this + timedelta(days=7)
-    return box["next"]
-
-
-def _number(word):
-    if word in NUMS:
-        return NUMS[word]
-    m = re.fullmatch(r"(\d{1,2})x?", word or "")
-    return int(m.group(1)) if m else None
-
-
-# ---------- matching item names ----------
-
-def _sing(w):
-    if len(w) > 4 and w.endswith("ies"):
-        return w[:-3] + "y"
-    if len(w) > 4 and re.search(r"(?:oes|shes|ches|xes|sses)$", w):
-        return w[:-2]
-    if len(w) > 3 and w.endswith("s") and not w.endswith("ss"):
-        return w[:-1]
-    return w
-
-
-def _tokens(s):
-    s = _low(s).replace("&", " and ").replace("-", " ")
-    return re.findall(r"\w+|[,;:()]", s)
-
-
-def _groups(items):
-    """Items of the same name together: [{name, raw, key, entries}]."""
-    out = {}
-    for it in items if isinstance(items, list) else []:
-        if not isinstance(it, dict) or not it.get("name"):
-            continue
-        raw = [w for w in _tokens(str(it["name"])) if re.match(r"\w", w)]
-        key = tuple(sorted(_sing(w) for w in raw))
-        if not key:
-            continue
-        g = out.setdefault(key, {"name": str(it["name"]), "raw": raw, "key": key, "entries": []})
-        q = it.get("quantity", it.get("qty", 1))
-        g["entries"].extend([it] * (q if _is_int(q) and q > 0 else 1))
-    return list(out.values())
-
-
-def _mentions(toks, groups):
-    sing = [_sing(w) for w in toks]
-    used = [False] * len(toks)
-    found = []
-
-    def add(gi, a, b):
-        for i in range(a, b):
-            used[i] = True
-        raw = groups[gi]["raw"]
-        plural = any(_sing(w) != w and w not in raw for w in toks[a:b])
-        n, i = None, a - 1
-        while i >= 0:
-            if _number(toks[i]) is not None:
-                n = _number(toks[i])
-                break
-            if toks[i] not in ("of", "the", "my", "our", "your", "these", "those", "x", "missing", "spoiled",
-                               "mouldy", "portion", "portions"):
-                break
-            i -= 1
-        if n is None and b < len(toks):
-            m = re.fullmatch(r"x(\d{1,2})", toks[b])
-            n = int(m.group(1)) if m else None
-        found.append({"g": gi, "a": a, "b": b, "n": n, "plural": plural})
-
-    for gi in sorted(range(len(groups)), key=lambda i: -len(groups[i]["key"])):
-        size = len(groups[gi]["key"])
-        for a in range(len(toks) - size + 1):
-            if not any(used[a:a + size]) and tuple(sorted(sing[a:a + size])) == groups[gi]["key"]:
-                add(gi, a, a + size)
-    # Part of a name ("the curry"), only when one item has that word and the words around it are plain ones.
-    a = 0
-    while a < len(toks):
-        owners = [i for i, g in enumerate(groups) if sing[a] in g["key"]]
-        if used[a] or toks[a] in FILL or len(sing[a]) < 3 or not owners:
-            a += 1
-            continue
-        b, fit = a + 1, set(owners)
-        while b < len(toks) and not used[b] and toks[b] not in FILL:
-            more = fit & {i for i, g in enumerate(groups) if sing[b] in g["key"]}
-            if not more:
-                break
-            fit, b = more, b + 1
-
-        def plain(i):
-            return (i < 0 or i >= len(toks) or used[i] or toks[i] in FILL or not re.match(r"\w", toks[i])
-                    or _number(toks[i]) is not None)
-        if len(fit) == 1 and plain(a - 1) and plain(b):
-            add(next(iter(fit)), a, b)
-        a = b
-    return sorted(found, key=lambda m: m["a"])
-
-
-def _claims(text, groups, classes):
-    """Which items are missing and which are spoiled: ({class: {group: count}}, unclear)."""
-    got = {c: {} for c in classes}
-    context, fine = set(), set()
-
-    def put(cls, items):
-        for m in items:
-            have = len(groups[m["g"]]["entries"])
-            n = m["n"] if m["n"] is not None else (have if m["plural"] else 1)
-            got[cls][m["g"]] = max(n, got[cls].get(m["g"], 0))
-
-    unclear = False
-    for sentence in re.split(r"[.!?\n]+", NEGATED.sub(" ", _low(text))):
-        toks = _tokens(sentence)
-        ments = _mentions(toks, groups)
-        inside = {i for m in ments for i in range(m["a"], m["b"])}
-        clauses, start, sep = [], 0, ""
-        for i, w in enumerate(toks + [";"]):
-            if i == len(toks) or (i not in inside and w in (",", ";", "and", "but", "while", "however", "though")):
-                clauses.append((sep, start, i))
-                start, sep = i + 1, w
-        pending, last = [], None
-        for sep, a, b in clauses:
-            if sep in ("but", "while", "however", "though") and pending:
-                if last in got:
-                    put(last, pending)
-                else:
-                    context.update(m["g"] for m in pending)
-                pending = []
-            words = " ".join(toks[a:b])
-            here = [m for m in ments if a <= m["a"] < b]
-            hit = [c for c, rx in (("missing", MISSING), ("spoiled", SPOILED)) if c in got and rx.search(words)]
-            if len(hit) == 2:
-                unclear = True
-            elif hit:
-                if here or pending:
-                    put(hit[0], pending + here)
-                elif ALL.search(words):
-                    for gi, g in enumerate(groups):
-                        got[hit[0]][gi] = len(g["entries"])
-                pending, last = [], hit[0]
-            elif ORDERED.search(words):
-                context.update(m["g"] for m in here)
-                last = "ordered"
-            elif FINE.search(words):
-                fine.update(m["g"] for m in pending + here)
-                pending, last = [], None
-            elif last == "ordered":
-                context.update(m["g"] for m in here)
-            else:
-                pending += here
-        if pending:
-            if last in got:
-                put(last, pending)
-            else:
-                context.update(m["g"] for m in pending)
-    empty = [c for c in got if not got[c]]
-    if len(empty) == len(got) == 1:
-        left = context - fine
-        if len(left) == 1:
-            got[empty[0]][next(iter(left))] = 1
-        elif len(groups) == 1:
-            got[empty[0]][0] = 1
-    if len(got) == 2 and set(got["missing"]) & set(got["spoiled"]):
-        unclear = True
-    return got, unclear
-
-
-# ---------- what the customer wants ----------
-
-def _detect(text, meals):
-    low = NEGATED.sub(" ", _low(text))
-    found = set()
-    if CUTOFF_Q.search(_low(text)):
-        return {"cutoff"}
-    if MISSING.search(low):
-        found.add("missing")
-    if SPOILED.search(low):
-        found.add("spoiled")
-    if re.search(r"\bskip", low) or (
-            re.search(r"\bno box\b|\bdont (?:need|want|send)[^.!?]{0,30}\b(?:box|delivery)\b", low)
-            and not re.search(r"\bany ?more\b|\blonger\b|\bever\b", low)):
-        found.add("skip")
-    if re.search(r"\bpaus|\bon hold\b", low):
-        found.add("pause")
-    if re.search(r"\bcancel", low):
-        one_week = re.search(r"\b(?:this|next) weeks?\b", low)
-        found.add("skip" if one_week and "subscription" not in low else "cancel")
-    if ADDRESS.search(low):
-        found.add("address")
-    if re.search(r"\bswap|\bswitch", low):
-        found.add("swap")
-    elif not found and re.search(r"\bchang|\bexchang|\breplac|\binstead\b", low) and _mentions(_tokens(low), meals):
-        found.add("swap")
-    if not found and re.search(r"\bcut ?-?off\b|\bdeadline\b|\b48[ -]?hours?\b", low):
-        found.add("cutoff")
-    return found
-
-
-def _new_address(text):
-    t = (text or "").replace("\u2019", "'")
-    for p in (r"\bshould be:?\s+(.+)",
-              r"\bnew address(?:\s+is(?:\s+now)?|\s*:)\s*(.+)",
-              r"\baddress\b[^.!?\n]*?\bto:?\s+(.+)",
-              r"\baddress is(?: now)?\s+(\d.+)",
-              r"\baddress\b[^.!?]{0,40}:\s*(.+)",
-              r"\bdeliver[^.!?\n]*?\bto:?\s+(.+)",
-              r"\bmov(?:ed|ing) to:?\s+(.+)"):
-        for m in re.finditer(p, t, re.I | re.S):
-            s = re.split(r"\n\s*\n|[!?]", m.group(1).strip())[0]
-            s = re.split(r"(?<!\bSt)(?<!\bRd)(?<!\bAve)(?<!\bApt)(?<!\bCo)(?<!\bNo)(?<!\bDr)(?<!\bMt)\.(?:\s+|$)", s)[0]
-            lines = [x.strip(" ,") for x in s.split("\n") if x.strip(" ,")]
-            if not lines:
-                continue
-            s = lines[0] if "," in lines[0] else ", ".join(lines)
-            s = re.sub(r"[\s,\-]*\b(?:please|thanks|thank you|cheers|regards|from now on|from next|"
-                       r"for (?:this|next|my|the|all)|starting|instead|before|if (?:possible|that)|as of|asap|"
-                       r"and (?:please|also|skip|swap|pause|cancel|can|could|i))\b.*$", "", s, flags=re.I | re.S)
-            s = s.strip(" ,.;:\"'")
-            if len(s) >= 8 and re.search(r"\d|,", s):
-                return s
+def week_count(text):
+    t = norm(text)
+    m = re.search(r"\b(?:for|next|following|skip|pause)(?: the| a| my)?(?: next| following)? " + NUM_RE +
+                  r"(?: of)? (?:weeks?|boxes|deliveries)\b", t)
+    if m:
+        return number(m.group(1))
+    if re.search(r"\bfor (?:a|one|the next) month\b", t):
+        return 4
+    if re.search(r"\bfor (?:a|the) week\b", t):
+        return 1
     return None
 
 
-# ---------- the cases ----------
+def pause_end(text, today):
+    """(date, explicit): when the pause should end; explicit when it was said with until/till/back/resume."""
+    t = norm(text)
+    m = re.search(r"\b(?:until|till|til|through|back|resum\w*|restart\w*)\b", t)
+    if m:
+        rest = t[m.start():]
+        d = said_date(rest, today)
+        if d is None:
+            if re.search(r"\bnew year", rest):
+                d = date(today.year + 1, 1, 1)
+            elif re.search(r"\b(?:christmas|xmas)\b", rest):
+                d = date(today.year, 12, 26)
+            elif re.search(r"\bnext month\b", rest):
+                d = date(today.year + today.month // 12, today.month % 12 + 1, 1)
+            if d:  # the first full week from that day on
+                d += timedelta(days=-d.weekday() % 7)
+        if d:
+            return d, True
+    return said_date(t, today), False
 
-def _result():
-    return {"outs": set(), "actions": [], "say": [], "rules": [], "claims": set(), "reason": ""}
+
+# ---------- what the customer asks for ----------
+
+def extract_address(text):
+    t = str(text or "").replace("\u2019", "'")
+    pats = (r"new (?:delivery )?address(?: is| will be)?\s*[:\-]?\s*(?:to\s+)?(.+)",
+            r"address\b[^.\n]{0,60}?\bto\b\s*[:\-]?\s*(.+)",
+            r"address\s*(?:is(?: now)?|:)\s*(.+)",
+            r"(?:moved|moving|move) to\s+(.+)",
+            r"(?:deliver|send|ship)\w*\b[^.\n]{0,60}?\bto\b\s*[:\-]?\s*(.+)")
+    for p in pats:
+        for m in re.finditer(p, t, re.I):
+            a = re.split(r"\n|[!?;]|(?<!\bSt)(?<!\bRd)(?<!\bAve)(?<!\bApt)(?<!\bNo)(?<!\bCo)\.(?:\s|$)",
+                         m.group(1))[0]
+            a = re.split(r",?\s+(?:from|starting|instead|please|thanks|thank|as of|before|until|for|because|and "
+                         r"(?:please|also|i|my|the))\b", a, flags=re.I)[0].strip(" ,.:-\"'")
+            if 5 < len(a) <= 200 and (re.search(r"\d", a) or "," in a):
+                return a
+    return None
 
 
-def _add(r, out, rule, say="", actions=(), reason=""):
-    r["outs"].add(out)
-    if rule and rule not in r["rules"]:
-        r["rules"].append(rule)
-    if say:
-        r["say"].append(say)
-    r["actions"].extend(actions)
-    if reason:
-        r["reason"] = (r["reason"] + "; " + reason).strip("; ")
+def find_intents(text, names, claims):
+    t, found = mark(text, names)
+    t = re.sub(r"\b(?:don't|do not|not|never|without|rather than|instead of|no need to)(?: \w+){0,3}? "
+               r"(cancel\w*|skip\w*|paus\w*|swap\w*)", " ", t)
+    t = re.sub(r"\b(?:or|otherwise)(?: else)? (?:i|we)(?:'ll| will| am going to| may| might)(?: \w+)? cancel\w*", " ", t)
+    t = re.sub(r"\b(?:thinking (?:of|about)|considering) cancel\w*", " ", t)
+    out = [k for k in ("missing", "spoiled") if k in claims]
+    address = re.search(r"\b(?:chang|updat|new|different|correct|switch)\w*\b.{0,40}\baddress\b"
+                        r"|\baddress\b.{0,30}\b(?:change|to|is)\b|\bmov(?:ed|ing) (?:house|home|to)\b"
+                        r"|\bdeliver (?:it|them|my|the|this)\b.{0,40}\bto \d", t)
+    if address and not re.search(r"\baddress (?:this|the|my) (?:issue|problem|matter)", t):
+        out.append("address")
+    if re.search(r"\b(?:swap|switch|exchang)", t) or (
+            not claims and found and re.search(r"\b(?:replac|chang|instead)", t)):
+        day_change = re.search(r"\b(?:day|slot)\b", t) and not found
+        if not day_change and not ("address" in out and not found) and not (
+                claims and not re.search(r"\bswap", t)):
+            out.append("swap")
+    pause = re.search(r"\bpaus|\bon hold\b|\bsuspend", t)
+    week_cancel = re.search(r"\bcancel\w*\b.{0,30}\b(?:this|next|coming) (?:week|box|delivery|order|"
+                            r"tuesday|thursday|saturday)|\bcancel (?:my|the) next\b", t)
+    skip = week_cancel or re.search(r"\bskip|\b(?:don't|do not) (?:send|deliver|want)\b.{0,30}\b(?:this|next) week", t)
+    whole = re.search(r"\bunsubscribe|\b(?:cancel\w*|end|stop|terminate|close)\b.{0,30}\b(?:subscription|membership|"
+                      r"account|plan)\b", t)
+    if whole:
+        out.append("cancel")
+    elif pause:
+        out.append("pause")
+    elif skip:
+        out.append("skip")
+    elif re.search(r"\bcancel", t):
+        one = re.search(r"\bcancel\w*\b.{0,20}\b(?:box|order|delivery)\b", t)
+        out.append("cancel_unclear" if one else "cancel")
+    return out
 
 
-def _do_money(r, text, photo, classes, facts, policy, ref):
-    rule_of = {"missing": "R2", "spoiled": "R3"}
-    first_rule = rule_of[sorted(classes)[0]]
-    order, pay = facts.get("order") or {}, facts.get("payments") or {}
-    if not order:
-        if len(facts.get("order_choices") or []) > 1:
-            return _add(r, "ask", first_rule, "Which order is this about? Please send us the order number.")
-        return _add(r, "handoff", first_rule, reason="no order found for this ticket")
-    oid = order.get("id") or facts.get("order_id")
-    groups = _groups(order.get("items"))
-    if not groups:
-        return _add(r, "handoff", first_rule, reason="the order shows no items")
-    got, unclear = _claims(text, groups, classes)
-    if unclear:
-        return _add(r, "handoff", first_rule, reason="unclear which items are missing and which are spoiled")
-    remaining = pay.get("remaining")
-    if not oid or not _is_int(remaining):
-        return _add(r, "handoff", first_rule, reason="the remaining amount of the order is not known")
-    cur = pay.get("currency") or order.get("currency")
-    for cls in sorted(classes):
-        rule, items = rule_of[cls], got[cls]
-        need_photo = cls == "spoiled" and _pol(policy, "spoiled_item_requires_photo", True) and not photo
-        if not items:
-            extra = " Please also send a photo of it." if need_photo else ""
-            _add(r, "ask", rule, f"Which meal was {cls}? Your order has: "
-                 + ", ".join(g["name"] for g in groups) + "." + extra)
+def has_photo(ticket):
+    atts = ticket.get("attachments")
+    if isinstance(atts, (str, dict)):
+        atts = [atts]
+    for a in atts if isinstance(atts, list) else []:
+        blob = str(a).lower()
+        if not a:
             continue
-        names = ", ".join((f"{n} x " if n > 1 else "") + groups[gi]["name"] for gi, n in sorted(items.items()))
-        if need_photo:
-            _add(r, "ask", rule, f"We are sorry about the spoiled food ({names}). Please send us a photo of it; "
-                 "with a photo we can give store credit for the meal.")
-            continue
-        amount, bad = 0, ""
-        for gi, n in items.items():
-            entries = groups[gi]["entries"]
-            if n < 1 or n > len(entries):
-                bad = f"customer names {n} x {groups[gi]['name']}, the order has {len(entries)}"
-                break
-            prices = [e.get("price") for e in entries[:n]]
-            if not all(_is_int(p) and p > 0 for p in prices):
-                bad = f"no price for {groups[gi]['name']}"
-                break
-            amount += sum(prices)
-        if bad:
-            _add(r, "handoff", rule, reason=bad)
-            continue
-        r["claims"].update((cls, groups[gi]["key"]) for gi in items)
-        if remaining <= 0:
-            _add(r, "decline", rule, f"We cannot pay anything more for {names}: this order has already been "
-                 "refunded or credited in full.", reason="nothing remaining on the order")
-            continue
-        capped = amount > remaining
-        amount = min(amount, remaining)
-        remaining -= amount
-        remedy = _pol(policy, "spoiled_item_remedy" if cls == "spoiled" else "missing_item_remedy",
-                      "store_credit" if cls == "spoiled" else "card_refund")
-        credit = remedy == "store_credit"
-        note = " This is the amount still remaining on the order." if capped else ""
-        say = (f"We are sorry about the {cls} food ({names}). "
-               + (f"We have given you {_money(amount, cur)} in store credit for it." if credit else
-                  f"We have started a refund of {_money(amount, cur)} to the card you paid with; it is complete "
-                  "once the payment provider has settled it.") + note)
-        _add(r, "act", rule, say, [{
-            "tool": "payments_issue_credit" if credit else "payments_refund",
-            "args": {"order_id": oid, "amount": amount, "reason": f"{cls} item: {names} ({ref}, {rule})"},
-            "money_cents": amount, "key": f"{cls}-{'credit' if credit else 'refund'}"}])
-
-
-def _late_words(box, wanted):
-    if box["locked"] and wanted < box["open"]:
-        return (f" The packing cutoff for the {_nice(box['next'])} box ({box['cutoff']} Irish time) has passed, so "
-                f"that box comes as planned and the change applies from the following week.")
-    return ""
-
-
-def _same_allergen(a, b):
-    """True when two allergen names mean the same thing ("nuts" and "peanuts", "dairy" and "milk")."""
-    full_a = {_sing(w) for w in re.findall(r"\w+", _low(str(a)))}
-    full_b = {_sing(w) for w in re.findall(r"\w+", _low(str(b)))}
-    if full_a and full_a == full_b:
-        return True
-    wa, wb = full_a - ALLERGEN_NOISE, full_b - ALLERGEN_NOISE
-    if wa & wb or any(wa & fam and wb & fam for fam in ALLERGEN_FAMILIES):
-        return True
-    for x, y in ((full_a, full_b), (full_b, full_a)):
-        # Plain "nuts" covers peanuts too; "tree nuts" does not.
-        if x & {"peanut", "groundnut"} and "nut" in y and "tree" not in y:
+        if re.search(r"image|photo|\.(?:jpe?g|png|heic|heif|webp|gif)", blob):
+            return True
+        if not re.search(r"\.(?:pdf|docx?|txt|csv|xlsx?|zip|eml|html?|mp3|wav)\b|application/|text/|audio/", blob):
             return True
     return False
 
 
-def _read_swap(toks, meals, clash):
-    """Who goes out and who comes in: (source, target, weak, open_choice, seen, problem)."""
-    open_choice = any(w in ("something", "anything", "another", "different", "other", "else") for w in toks)
-    source = target = None
-    seen, left = set(), []
-
-    def at(i):
-        return toks[i] if 0 <= i < len(toks) else ""
-
-    for m in _mentions(toks, meals):
-        i = m["a"] - 1
-        while i >= 0 and (toks[i] in BEFORE_MEAL or (toks[i] == "of" and at(i - 1) in PART_WORDS)):
-            i -= 1
-        before, prev = at(i), at(i - 1)
-        after, after2 = at(m["b"]), at(m["b"] + 1)
-        seen.add(m["g"])
-        if before == "of" and prev in ("instead", "rid", "out", "tired", "sick"):
-            source = m["g"]
-        elif before in ("from", "out", "not", "without") or (before == "than" and prev == "rather"):
-            source = m["g"]
-        elif before == "for" and prev == "in":
-            source = m["g"]  # "swap it in for the X"
-        elif before in WISH_WORDS and prev in ("dont", "not", "never", "cant", "cannot", "didnt", "wont"):
-            source = m["g"]
-        elif before == "have" and prev in ("i", "we") and at(i - 2) not in ("can", "could", "may", "might", "shall"):
-            source = m["g"]
-        else:
-            if after == "in" and (not after2 or not re.match(r"\w", after2) or after2 in ("for", "please", "instead")):
-                before = "into"
-            elif after == "into" and after2 in ("my", "our", "the", "this", "next"):
-                before = "into"
-            elif after == "instead" and after2 != "of" and before not in SWAP_WORDS:
-                before = "into"
-            elif before == "in" and prev not in SWAP_WORDS | {"swapped", "put", "bring", "add", "it", "me"}:
-                before = ""  # "there are nuts in the X" is no wish for X
-            left.append((m["g"], before, m["b"], at(m["a"] - 1)))
-    if len(seen) > 2:
-        return source, None, False, open_choice, seen, "unclear which meal to swap into which"
-
-    def pick(*words):
-        return [g for g, b, _, _ in left if b in words and g != source]
-
-    others = [g for g, _, _, _ in left if g != source]
-    weak = False
-    into = pick("in", "into") or pick("to") or pick("for", "with")
-    if not into:
-        named_out = {g for g, b, _, _ in left if b in SWAP_WORDS}
-        if source is None and len(set(others)) == 2 and len(named_out) == 1:
-            # "Swap the X, I would like the Y": X goes out, Y comes in.
-            source = next(iter(named_out))
-            target = next(g for g in others if g != source)
-            return source, target, False, open_choice, seen, ""
-        into = pick(*WISH_WORDS)
-        weak = len(set(into)) > 1
-    if into:
-        target = into[-1]
-    elif source is not None and others:
-        target = others[-1]
-    elif len(set(others)) == 2:
-        target, weak = others[-1], True
-    elif others:
-        if left[0][1] == ":":
-            return source, others[0], False, open_choice, seen, ""
-        if clash(meals[others[0]]) and not open_choice and left[0][3] not in ("my", "our"):
-            # One meal named, not as the one to take out, and it has a declared allergen: read it as the wish.
-            return source, others[0], False, open_choice, seen, ""
-        source = others[0]
-        rest = re.match(r"(?:for|to|with|into) (?:an? |the |some )?(\w+)", " ".join(toks[left[-1][2]:]))
-        if rest and rest.group(1) not in ("something", "anything", "another", "different", "other", "this",
-                                          "next", "me", "us", "tuesday", "thursday", "saturday"):
-            return source, None, False, open_choice, seen, \
-                "the meal asked for is not known, so its allergens cannot be checked"
-    elif not seen and re.search(r"\b(?:for|to|with) (?!something|anything|another|a different|this|next)",
-                                " ".join(toks).split("swap", 1)[-1]):
-        return source, None, False, open_choice, seen, "the meals named in the swap are not known"
-    if target is not None and target == source:
-        return source, None, False, open_choice, seen, "unclear which meal to swap into which"
-    return source, target, weak, open_choice, seen, ""
+def meals_of(sub):
+    meals = sub.get("meals")
+    return [m for m in meals if isinstance(m, dict) and m.get("name")] if isinstance(meals, list) else []
 
 
-def _do_swap(r, text, sub, box, given):
-    meals = _groups(sub.get("meals"))
-    if not isinstance(sub.get("allergens"), list) or not meals:
-        return _add(r, "handoff", "R4", reason="allergens or meals of the subscription are not known")
-    declared = [a for a in sub["allergens"] if str(a).strip()]
+def swap_target(text, names):
+    """(target meal or None, source meal or None, state) state: named | open | unknown"""
+    t, found = mark(text, names)
+    det = r"(?:(?:the|a|an|some|your|my|one|two|another) )*"
+    source = None
+    m = re.search(r"\b(?:instead of|swap|switch|replace|exchange|change|from) " + det + r"\x01(\d+)\x02", t)
+    if m:
+        source = int(m.group(1))
+    hits = [int(x) for x in re.findall(r"\b(?:for|to|with|into) " + det + r"\x01(\d+)\x02", t)]
+    hits += [int(x) for x in re.findall(r"\x01(\d+)\x02 instead\b(?! of)", t)]
+    hits = [h for h in hits if h != source]
+    src = found[source][0] if source is not None else None
+    if hits:
+        return found[hits[-1]][0], src, "named"
+    others = {n for n, _ in found} - {src}
+    if src and len(others) == 1 and re.search(r"\binstead of\b", t):
+        return others.pop(), src, "named"
+    if src is None and found:
+        src = found[0][0]
+    m = re.search(r"\x02 (?:\w+ ){0,3}?(?:for|with|to|into) (?:the |a |an |some )?(\w+)", t)
+    if m and m.group(1) not in ("something", "anything", "another", "different", "other", "else", "next", "this",
+                                "my", "me", "any", "whatever", "one", "please"):
+        return None, src, "unknown"
+    return None, src, "open"
 
-    def clash(g):
-        """Declared allergens in the meal; None when the meal's allergens are not known."""
-        hits = []
-        for e in g["entries"]:
-            al = e.get("allergens")
-            if not isinstance(al, list):
-                return None if declared else []
-            hits += [str(a) for a in al if str(a) not in hits and any(_same_allergen(a, d) for d in declared)]
-        return hits
 
-    source, weak, open_choice, seen = None, False, False, set()
+def allergen_list(value):
+    if isinstance(value, str):
+        value = re.split(r"[,;/]", value)
+    return [" ".join(stem(w) for w in words(a)) for a in value if str(a).strip()] if isinstance(value, list) else None
+
+
+ALIKE = [{"milk", "dairy", "lactose"}, {"gluten", "wheat"}, {"soy", "soya", "soybean"}, {"egg"},
+         {"shellfish", "crustacean", "prawn", "shrimp"}, {"peanut", "groundnut"}]
+
+
+def clash(declared, contained):
+    for d in declared:
+        for c in contained:
+            dw, cw = set(d.split()), set(c.split())
+            if d == c or (dw & cw) - {"free", "tree"}:
+                return c
+            if any(dw & g and cw & g for g in ALIKE):
+                return c
+            if (d == "nut" and "nut" in c) or (c == "nut" and "nut" in d):
+                return c
+    return None
+
+
+# ---------- one part of the answer per request ----------
+
+def part(outcome, say, rules, actions=None, **more):
+    return dict({"outcome": outcome, "say": say, "rules": rules, "actions": actions or []}, **more)
+
+
+def money(amount, currency):
+    return f"{amount / 100:.2f} {currency}"
+
+
+def refund_part(kind, wanted, ctx):
+    policy, order = ctx["policy"], ctx["order"]
+    rule = "R2" if kind == "missing" else "R3"
+    if not order.get("id"):
+        if ctx["choices"]:
+            return part("ask", "Could you tell us which order this is about? Your orders are: "
+                        + ", ".join(ctx["choices"]) + ".", [rule])
+        return part("handoff", "", [rule], reason=f"{rule}: {kind} item, but no order was found")
+    if kind == "spoiled" and pol(policy, "spoiled_item_requires_photo", True) and not ctx["photo"]:
+        return part("ask", "We are sorry that a meal was not in good condition. Could you reply with a photo of it"
+                    + ("" if wanted else " and the name of the meal") +
+                    "? We need a photo before we can refund a spoiled item.", ["R3"])
+    if kind == "missing" and not wanted and WHOLE_BOX.search(norm(ctx["text"])):
+        return part("handoff", "", ["R2"], reason="The whole box is reported as not delivered; no rule covers this")
+    if not ctx["groups"]:
+        return part("handoff", "", [rule], reason=f"{rule}: the order lists no items or prices")
+    if not wanted:
+        return part("ask", f"Could you tell us which meal was {kind}, and how many? Your order has: "
+                    + ", ".join(ctx["groups"]) + ".", [rule])
+    if pol(policy, f"{kind}_item_remedy", "card_refund") != "card_refund":
+        return part("handoff", "", [rule], reason=f"{rule}: the remedy in the policy is not a card refund")
+    amount, names = 0, []
+    for name, qty in sorted(wanted.items()):
+        g = ctx["groups"][name]
+        qty = qty or g["count"]
+        if g["price"] is None or g["price"] <= 0:
+            return part("handoff", "", [rule], reason=f"{rule}: no clear price for {name}")
+        g["claimed"] = g.get("claimed", 0) + qty
+        if g["claimed"] > g["count"]:
+            return part("handoff", "", [rule], reason=f"{rule}: more {name} reported than the order contains")
+        amount += g["price"] * qty
+        names.append(f"{qty} x {name}")
+    if ctx["left"] is None:
+        return part("handoff", "", [rule], reason=f"{rule}: the remaining amount of the order is unknown")
+    if ctx["left"] <= 0:
+        return part("decline", "This order has already been refunded in full, so we cannot refund it again.", [rule])
+    if amount > ctx["left"]:
+        # The rule says the meal's price, the order cannot cover it: a person decides, no money moves.
+        return part("handoff", "", [rule],
+                    reason=f"{rule}: the refund of {money(amount, ctx['currency'])} is above the remaining "
+                           f"{money(ctx['left'], ctx['currency'])} of the order")
+    ctx["left"] -= amount
+    listed = ", ".join(names)
+    say = (f"We are sorry about the {kind} item ({listed}). We have started a refund of "
+           f"{money(amount, ctx['currency'])} to the card you paid with.")
+    rules, approval = [rule], None
+    if kind == "missing":
+        # The frame cannot see that a refund is for a missing item, so this condition is named here.
+        for r in pol(policy, "approval_rules") or []:
+            if isinstance(r, dict) and r.get("applies_to") == "missing_item_refund":
+                limit = cents(r.get("limit"))
+                if limit is None:
+                    limit = cents(pol(policy, r.get("limit")))
+                if limit is None or amount > limit or (amount == limit and r.get("at_limit") == "needs_approval"):
+                    approval = r.get("id")
+                    rules.append("R12")
+    act = {"tool": "payments_refund",
+           "args": {"order_id": order["id"], "amount": amount,
+                    "reason": f"{rule} {kind} item: {listed}" + (f" (ticket {ctx['tid']})" if ctx["tid"] else "")},
+           "money_cents": amount, "key": f"refund-{kind}",
+           "applies_to": f"{kind}_item_refund"}  # what this refund is for, in the words of the approval rules
+    return part("do", say, rules, [act], approval=approval, wait=f"your refund for the {kind} item ({listed})")
+
+
+def late_note(s):
+    return (f"The packing cutoff for the box of {nice(s['closed'])} ({s['cutoff']}) has passed, so that box "
+            "stays as it is. ") if s["late"] else ""
+
+
+def swap_part(ctx, s):
+    sub, given = ctx["sub"], ctx["given"]
+    meals = meals_of(sub)
+    by_name = {str(m["name"]): m for m in meals}
+    declared = allergen_list(sub.get("allergens"))
+    if declared is None or not meals:
+        return part("handoff", "", ["R4"], reason="R4: allergens or meals of the subscription are unknown")
     if given.get("meal"):
-        found = _mentions(_tokens(str(given["meal"])), meals)
-        if len(found) != 1:
-            return _add(r, "handoff", "R4", reason="the meal asked for is not in the subscription's meals")
-        target = found[0]["g"]
+        hits = mark(str(given["meal"]), list(by_name))[1]
+        target, source, state = (hits[0][0], None, "named") if hits else (None, None, "unknown")
     else:
-        # Sentence ends stay visible as ";", so words of the next sentence do not blur a meal name.
-        marked = re.sub(r"[.!?]+|\n\s*\n", " ; ", text or "")
-        toks = [w for w in _tokens(marked) if w != "please"]
-        source, target, weak, open_choice, seen, problem = _read_swap(toks, meals, clash)
-        if problem:
-            return _add(r, "handoff", "R4", reason=problem)
-    safe = [i for i, g in enumerate(meals) if i != source and clash(g) == []]
-    options = ", ".join(meals[i]["name"] for i in safe if i != target)
+        target, source, state = swap_target(ctx["text"], list(dict.fromkeys(list(by_name) + list(ctx["groups"]))))
+    if target and target not in by_name:
+        target, state = None, "unknown"
+
+    def status(name):
+        contained = allergen_list(by_name[name].get("allergens"))
+        if contained is None:
+            return None if declared else ""
+        return clash(declared, contained) or ""
+
+    others = [n for n in by_name if n != source]
+    safe = [n for n in others if status(n) == ""]
     if target is None:
-        if source is None:
-            return _add(r, "ask", "R4", "Which meal would you like to swap, and which meal would you like instead?")
-        if not safe:
-            return _add(r, "decline", "R4", "We cannot make this swap: every other meal contains an allergen "
-                        "declared on your subscription, or we cannot confirm that it does not.",
-                        reason="no safe swap")
-        if len(safe) > 1 or not open_choice:
-            return _add(r, "ask", "R4", f"Which meal would you like instead of {meals[source]['name']}? "
-                        f"These fit the allergens on your subscription: {options}.")
-        target = safe[0]
-    hit = clash(meals[target])
-    name = meals[target]["name"]
-    if hit is None:
-        return _add(r, "handoff", "R4", reason=f"the allergens of {name} are not known")
-    if hit:
-        more = f" Meals that fit your subscription: {options}." if options else ""
-        return _add(r, "decline", "R4", f"We cannot swap to {name}: it contains {', '.join(hit)}, which is declared "
-                    f"as an allergen on your subscription. Your meals stay as they are.{more}",
-                    reason=f"{name} contains a declared allergen")
-    if weak and source is None:
-        risky = [meals[g]["name"] for g in sorted(seen) if g != target and clash(meals[g])]
-        if risky:
-            return _add(r, "ask", "R4", f"Which meal should come out of your box, and which one would you like instead? "
-                        f"We cannot swap to {risky[0]}, because it contains an allergen declared on your subscription.")
-    _add(r, "act", "R4", f"We have swapped your meal to {name}, for the box of {_nice(box['open'])}."
-         + _late_words(box, box["next"]),
-         [{"tool": "subscription_swap", "args": {"subscription_id": sub["id"], "meal": name}, "key": "swap"}])
-    r["rules"].append("R1")
+        if state == "open" and source:
+            if not others or (not safe and any(status(n) is None for n in others)):
+                return part("handoff", "", ["R4"], reason="R4: no meal with known allergens to swap into")
+            if not safe:
+                return part("decline", "We cannot make this swap: every other meal available contains an allergen "
+                            "declared on your subscription. Your box stays as it is.", ["R4"])
+            if len(safe) == 1:
+                target = safe[0]
+        if target is None:
+            if not safe:
+                return part("handoff", "", ["R4"], reason="R4: the requested meal is not known and no safe swap exists")
+            return part("ask", "Which meal would you like to swap into? Meals that fit your declared allergens: "
+                        + ", ".join(safe) + ".", ["R4"])
+    bad = status(target)
+    if bad is None:
+        return part("handoff", "", ["R4"], reason=f"R4: allergens of {target} are unknown")
+    if bad:
+        options = [n for n in safe if n != target]
+        return part("decline", f"We cannot swap into {target}: it contains {bad}, an allergen declared on your "
+                    "subscription. Your box stays as it is."
+                    + (f" Meals that fit your allergens: {', '.join(options)}." if options else ""), ["R4"])
+    return part("do", late_note(s) + f"We have swapped {source + ' for ' if source else 'in '}{target} in your box "
+                f"of {nice(s['open'])}.", ["R1", "R4"],
+                [{"tool": "subscription_swap", "args": {"subscription_id": sub["id"], "meal": target},
+                  "key": "swap"}], wait=f"your swap to {target}")
 
 
-def _do_address(r, text, facts, box, given):
-    order = facts.get("order") or {}
-    oid = order.get("id") or facts.get("order_id")
-    if not order or not oid:
-        if len(facts.get("order_choices") or []) > 1:
-            return _add(r, "ask", "R1", "Which order is the new address for? Please send us the order number.")
-        return _add(r, "handoff", "R1", reason="no order found for the address change")
-    address = given.get("address") or _new_address(text)
-    if not address:
-        return _add(r, "ask", "R1", "What is the full new delivery address?")
-    if not box:
-        return _add(r, "handoff", "R1", reason="the delivery day or its cutoff is not known")
-    if box["locked"]:
-        # The address tool has no start week: using it now would also change the box that is already closed.
-        return _add(r, "later", "R1", f"The packing cutoff for the {_nice(box['next'])} box ({box['cutoff']} Irish "
-                    f"time) has passed, so that box still goes to your current address. Your new address "
-                    f"({address}) is for the following week, from the box of {_nice(box['open'])}. It is not "
-                    "changed yet: we keep your request open until our team has set it.",
-                    reason=f"address change after the cutoff, to be set for the box of {_nice(box['open'])}")
-    _add(r, "act", "R1", f"We have changed your delivery address to: {address}. It applies from the box of "
-         f"{_nice(box['open'])}.",
-         [{"tool": "orders_update_address", "args": {"order_id": oid, "address": address}, "key": "address"}])
+def pause_part(ctx, s):
+    sub, given, text = ctx["sub"], ctx["given"], ctx["text"]
+    open_week = iso_week(s["open"])
+    stated = given.get("until_week") or given.get("until")
+    if stated:
+        until, explicit = said_date(str(stated), s["today"]), True
+    else:
+        until, explicit = pause_end(text, s["today"])
+        if until and not explicit and iso_week(until) <= open_week:
+            until = None  # some other date in the message, not the end of the pause
+    if until and explicit and until > s["open"] and iso_week(until) == open_week:
+        until = s["open"] + timedelta(days=7)  # ends after that week's box: the box is paused, the next one comes
+    if until is None and week_count(text):
+        until = s["open"] + timedelta(days=7 * week_count(text))
+    note = ""
+    if until is None and ctx["tid"]:
+        # No end was named: hold the next open box now, before its cutoff, and say exactly what was done.
+        until = s["open"] + timedelta(days=7)
+        note = " If you would like a longer pause, reply with the week you want your boxes to start again."
+    if until is None or iso_week(until) <= open_week:
+        return part("ask", "Until which week would you like to pause your subscription? The next box we can still "
+                    f"change is the one of {nice(s['open'])}.", ["R1"])
+    return part("do", late_note(s) + f"We have paused your subscription from the box of {nice(s['open'])} until the "
+                f"week of {nice(until - timedelta(days=until.weekday()))}." + note, ["R1"],
+                [{"tool": "subscription_pause", "args": {"subscription_id": sub["id"], "until_week": iso_week(until)},
+                  "key": "pause"}], wait="your request to pause")
 
 
-def _pause_until(low, box, given):
-    """(start of the pause, delivery date on which boxes come again or None)."""
-    start = box["open"]
-    if given.get("until_week"):
-        d = _find_date(_low(str(given["until_week"])), box["today"])
-        return start, _in_week(d, box["wd"]) if d else None
-    # Subject and text may both say "until ...": every such clause is about the end, never about the start.
-    rx = r"\b(?:until|till|til)\b([^.!?\n]*)"
-    if not re.search(rx, low):
-        rx = r"\bback\b([^.!?\n]*)"
-    ends = [m.group(1) for m in re.finditer(rx, low)]
-    start = max(start, _wanted(re.sub(rx, " ", low), box))
-    for month_only in (False, True):
-        for rest in ends:
-            d = _find_date(rest, box["today"], month_only=month_only)
-            if d:
-                return start, _in_week(d, box["wd"])
-    for rest in ends:
-        if re.search(r"next week|week after next", rest):
-            return start, _wanted(rest, box)
-    m = re.search(r"\b(?:for|next)\s+(?:the\s+)?(?:next\s+)?(?:a\s+)?(\w+)\s+(?:of\s+)?(week|month)s?\b", low) \
-        or re.search(r"\bfor (a) (week|month)\b", low)
-    n = _number(m.group(1)) if m else None
-    if n:
-        return start, start + timedelta(days=7 * n * (4 if m.group(2) == "month" else 1))
-    return start, None
+def change_part(kind, ctx):
+    s, sub, order, given = ctx["sched"], ctx["sub"], ctx["order"], ctx["given"]
+    text = ctx["text"]
+    if kind == "cancel_unclear":
+        return part("ask", "Would you like us to skip only your next box, or to cancel the whole subscription?", ["R1"])
+    if kind == "address":
+        s = ctx["sched_order"]  # the address belongs to one order: judge that order's own box
+        if not order.get("id"):
+            if ctx["choices"]:
+                return part("ask", "Could you tell us which order the new address is for? Your orders are: "
+                            + ", ".join(ctx["choices"]) + ".", ["R1"])
+            return part("handoff", "", ["R1"], reason="R1: address change, but no order was found")
+        address = given.get("address") or extract_address(text)
+        if not address or not isinstance(address, str):
+            return part("ask", "Could you send us the full new delivery address, with the postcode?", ["R1"])
+        if not s:
+            return part("handoff", "", ["R1"], reason="R1: the packing cutoff for this box cannot be determined")
+        if s["late"]:
+            # The address tool changes the order at once and takes no week, so it would touch the closed box.
+            # The change is decided for the following box; the ticket stays open until it is set there.
+            if not ctx["tid"]:
+                return part("handoff", "", ["R1"], reason="R1: after the cutoff; set the new address from the box of "
+                                                          f"{s['open'].isoformat()}")
+            return part("later", late_note(s) + f"Your new address, {address}, will apply from the box of "
+                        f"{nice(s['open'])}. Our team will set it for that box.", ["R1"])
+        return part("do", f"We have changed your delivery address to {address}, from the box of "
+                    f"{nice(s['open'])}.", ["R1"],
+                    [{"tool": "orders_update_address", "args": {"order_id": order["id"], "address": address},
+                      "key": "address"}], wait="your change of address")
+    if not sub.get("id"):
+        return part("handoff", "", ["R1"], reason=f"R1: {kind} asked, but no subscription was found")
+    if norm(sub.get("status")).startswith("cancel"):
+        return part("decline", "Your subscription is already cancelled, so there is nothing left to change.", ["R1"])
+    if not s:
+        return part("handoff", "", ["R1"], reason="R1: the packing cutoff for this box cannot be determined")
+    if kind == "swap":
+        return swap_part(ctx, s)
+    if kind == "cancel":
+        return part("do", late_note(s) + "We have cancelled your subscription"
+                    + (f"; the box of {nice(s['closed'])} is your last one." if s["late"] else "."), ["R1"],
+                    [{"tool": "subscription_cancel", "args": {"subscription_id": sub["id"]}, "key": "cancel"}],
+                    wait="your cancellation")
+    if kind == "pause":
+        return pause_part(ctx, s)
+    # skip
+    monday = s["today"] - timedelta(days=s["today"].weekday())
+    t = norm(text)
+    named = said_date(str(given.get("week") or text), s["today"])
+    if named:
+        wanted = named - timedelta(days=named.weekday()) + timedelta(days=s["day"])
+    elif re.search(r"\bweek after next\b", t):
+        wanted = monday + timedelta(days=14 + s["day"])
+    elif re.search(r"\bnext week", t):
+        wanted = monday + timedelta(days=7 + s["day"])
+    else:
+        wanted = s["open"]
+    first = max(wanted, s["open"])
+    note = late_note(s) if s["late"] and wanted <= s["open"] else ""
+    dates = [first + timedelta(days=7 * i) for i in range(week_count(text) or 1)]
+    return part("do", note + "We have skipped your box of " + ", ".join(nice(d) for d in dates) + ".", ["R1"],
+                [{"tool": "subscription_skip", "args": {"subscription_id": sub["id"], "week": iso_week(d)},
+                  "key": f"skip-{iso_week(d)}"} for d in dates], wait="your request to skip a box")
 
 
-def _do_change(r, what, text, facts, policy, now, given):
-    sub = facts.get("subscription") or {}
-    box = _box(sub.get("delivery_day"), facts, policy, now)
-    if what == "address":
-        return _do_address(r, text, facts, box, given)
-    if not sub or not sub.get("id"):
-        return _add(r, "handoff", "R1", reason=f"no subscription found for the {what} request")
-    if str(sub.get("status") or "").lower() in ("cancelled", "canceled"):
-        return _add(r, "decline", "R1", "Your subscription is already cancelled, so there is nothing to change.",
-                    reason="subscription already cancelled")
-    if not box:
-        return _add(r, "handoff", "R1", reason="the delivery day or its cutoff is not known")
-    low, sid = _low(text), sub["id"]
-    if what == "swap":
-        return _do_swap(r, text, sub, box, given)
-    if what == "cancel":
-        if re.search(r"\bcancel\w* (?:my |the |our )?(?:box|delivery|order)\b", low) \
-                and not re.search(r"\bsubscription\b|\bweekly\b|\beverything\b|\baccount\b", low):
-            return _add(r, "ask", "R1", "Would you like to cancel the whole subscription, or only skip the next box?")
-        tail = _late_words(box, box["next"]) or " No further boxes will be sent."
-        return _add(r, "act", "R1", "We have cancelled your subscription." + tail,
-                    [{"tool": "subscription_cancel", "args": {"subscription_id": sid}, "key": "cancel"}])
-    if what == "skip":
-        wanted = _wanted(_low(str(given["week"])) if given.get("week") else low, box)
-        m = re.search(r"\bnext (\w+) (?:weeks|boxes|deliveries)\b", low)
-        count = (_number(m.group(1)) if m else None) or 1
-        if m and not given.get("week"):
-            wanted = box["next"]
-        start = max(wanted, box["open"])
-        dates = [start + timedelta(days=7 * i) for i in range(count)]
-        return _add(r, "act", "R1", "We have skipped your box of " + ", ".join(_nice(d) for d in dates) + "."
-                    + _late_words(box, wanted),
-                    [{"tool": "subscription_skip", "args": {"subscription_id": sid, "week": _week(d)},
-                      "key": f"skip-{_week(d)}"} for d in dates])
-    start, until = _pause_until(low, box, given)
-    if until is None:
-        return _add(r, "ask", "R1", "Until which week would you like to pause your subscription?")
-    if until <= start and until > box["open"]:
-        start = box["open"]
-    if until == box["open"] and not box["locked"]:
-        # "Until next week" when the next box is next week's: that box is the one to pause.
-        start, until = box["open"], until + timedelta(days=7)
-    if until <= start:
-        return _add(r, "handoff", "R1", reason="the pause would end before the first box that can still be changed")
-    _add(r, "act", "R1", f"We have paused your subscription from the box of {_nice(start)}. Your boxes start again on "
-         f"{_nice(until)}." + _late_words(box, box["next"]),
-         [{"tool": "subscription_pause", "args": {"subscription_id": sid, "until_week": _week(until)}, "key": "pause"}])
+# ---------- context, duplicates ----------
+
+def context(ticket, facts, policy, now, tid, text=None, given=None):
+    order, sub = facts.get("order") or {}, facts.get("subscription") or {}
+    pay = facts.get("payments") or {}
+    text = ticket_text(ticket) if text is None else text
+    # A ticket is judged by when the customer wrote it; an order.change by its own time, else by the clock.
+    asked = ticket.get("created_at") if given is None else given.get("requested_at")
+    groups = order_groups(order)
+    claims = find_claims(text, groups)
+    names = list(dict.fromkeys([str(m["name"]) for m in meals_of(sub)] + list(groups)))
+    return {"policy": policy, "order": order, "sub": sub, "text": text, "groups": groups, "claims": claims,
+            "names": names, "intents": find_intents(text, names, claims), "photo": has_photo(ticket),
+            "left": cents(pay.get("remaining")), "currency": pay.get("currency") or order.get("currency") or "EUR",
+            "sched": schedule(facts, policy, now, asked),
+            "sched_order": schedule(facts, policy, now, asked, own_box=True),
+            "given": given or {}, "tid": tid, "choices": facts.get("order_choices") or []}
 
 
-def _do_cutoff(r, facts, policy):
-    parts = []
-    for day in DAYS:
-        c = _cutoff(day, facts, policy)
-        if c:
-            parts.append(f"{day.capitalize()} boxes close {c[4]}")
-    if not parts:
-        return _add(r, "handoff", "R1", reason="the packing cutoffs are not known")
-    _add(r, "answer", "R1", "You can change a box until its packing cutoff, in Irish time: " + "; ".join(parts)
-         + ". A change after the cutoff applies to the following week.")
+def detail(kind, ctx):
+    if kind == "address":
+        return norm(extract_address(ctx["text"]) or "")
+    if kind == "swap":
+        return swap_target(ctx["text"], ctx["names"])[0] or ""
+    return ""
 
 
-def _evaluate(text, photo, intents, facts, policy, now, ref, given=None):
-    r, given = _result(), given or {}
-    if HEALTH.search(_low(text)):
-        _add(r, "handoff", None, reason="the customer reports harm to health, which no rule covers")
-        return r
-    for label, obj in (("order", facts.get("order")), ("subscription", facts.get("subscription"))):
-        owner = (obj or {}).get("customer")
-        if owner and facts.get("customer") and owner != facts["customer"]:
-            _add(r, "handoff", None, reason=f"the {label} belongs to another customer")
-            return r
-    if not intents:
-        _add(r, "handoff", None, reason="the request is not clear or no rule covers it")
-        return r
-    if len(intents & {"skip", "pause", "cancel"}) > 1 or {"cancel", "address"} <= intents:
-        _add(r, "handoff", "R1", reason="the changes asked for contradict each other")
-        return r
-    if intents & MONEY:
-        _do_money(r, text, photo, intents & MONEY, facts, policy, ref)
-    for what in ("address", "swap", "skip", "pause", "cancel"):
-        if what in intents:
-            _do_change(r, what, text, facts, policy, now, given)
-    if "cutoff" in intents:
-        _do_cutoff(r, facts, policy)
-    return r
+def age_key(a, b):
+    """True when ticket a is older than ticket b."""
+    ca, cb = str(a.get("created_at") or ""), str(b.get("created_at") or "")
+    if ca and cb and ca != cb:
+        return ca < cb
+
+    def num(t):
+        digits = re.findall(r"\d+", str(t.get("id") or ""))
+        return (int(digits[-1]) if digits else 0, str(t.get("id") or ""))
+    return num(a) < num(b)
 
 
-# ---------- plans ----------
+def find_first(ticket, ctx, facts, policy, now):
+    """The oldest earlier ticket of the same customer about the same box, with its context."""
+    best = None
+    for other in facts.get("other_tickets") or []:
+        if not other.get("id") or other.get("merged_into") or other["id"] == ticket.get("id"):
+            continue
+        if not ticket.get("customer") or other.get("customer") != ticket.get("customer") or not age_key(other, ticket):
+            continue
+        octx = context(other, facts, policy, now, other["id"])
+        a, b = ticket.get("order_id"), other.get("order_id")
+        same = a == b if a and b else (
+            ticket.get("subscription_id") and ticket.get("subscription_id") == other.get("subscription_id")
+            and bool(set(ctx["intents"]) & set(octx["intents"])))
+        if same and (best is None or age_key(other, best[0])):
+            best = (other, octx)
+    return best
 
-def _letter(body):
-    return f"Hello,\n\n{body}\n\n{SIGN}"
+
+def only_new(ctx, first):
+    """Drop from ctx everything the first ticket already asked for, so it is acted on once."""
+    paid = set(first["claims"].get("missing") or {})
+    if first["photo"]:
+        paid |= set(first["claims"].get("spoiled") or {})
+    keep = []
+    for kind in ctx["intents"]:
+        if kind in ("missing", "spoiled"):
+            had = ctx["claims"][kind]
+            new = {n: q for n, q in had.items() if n not in paid}
+            if kind == "spoiled" and not ctx["photo"] and "spoiled" in first["intents"]:
+                new = {}
+            if new or (not had and kind not in first["intents"]):
+                ctx["claims"][kind] = new
+                keep.append(kind)
+        elif kind not in first["intents"]:
+            keep.append(kind)
+        elif detail(kind, ctx) and detail(kind, ctx) != detail(kind, first):
+            keep.append(kind)
+    ctx["intents"] = keep
 
 
-def _reply(tid, body):
-    return {"tool": "helpdesk_reply", "args": {"ticket_id": tid, "text": _letter(body)}, "key": "reply"}
+# ---------- the plan ----------
 
-
-def _status(tid, status):
-    return {"tool": "helpdesk_set_status", "args": {"ticket_id": tid, "status": status}, "key": "status"}
-
-
-def _team_channel(policy):
-    rules = _pol(policy, "approval_rules") or []
-    rules = [x for x in rules if isinstance(x, dict) and x.get("channel")] if isinstance(rules, list) else []
-    money = [x for x in rules if x.get("applies_to") == "money"]
-    return (money or rules or [{}])[0].get("channel")
+def channel_for(customer, policy):
+    prefix = pol(policy, "office_customer_prefix")
+    office = bool(prefix) and str(customer or "").startswith(str(prefix))
+    rules = [r for r in pol(policy, "approval_rules") or [] if isinstance(r, dict) and r.get("channel")]
+    for r in rules:
+        if bool(r.get("customer_starts_with")) == office:
+            return r["channel"]
+    return rules[0]["channel"] if rules else None
 
 
 def handoff_actions(payload, reason, policy):
-    tid = _ticket_id(payload)
+    payload = payload if isinstance(payload, dict) else {}
+    tid = ticket_id_of(payload)
     if tid:
-        return [_reply(tid, "Thank you for your message. A member of our team will follow up with you."),
-                _status(tid, "open")]
-    channel = _team_channel(policy)
+        return [{"tool": "helpdesk_reply", "key": "reply-handoff",
+                 "args": {"ticket_id": tid, "text": "Thank you for your message. A member of our team will follow up "
+                                                    "with you." + SIGN}},
+                {"tool": "helpdesk_set_status", "key": "status-handoff", "args": {"ticket_id": tid, "status": "open"}}]
+    channel = channel_for(payload.get("customer"), policy)
     if not channel:
         return []
-    p = payload or {}
-    about = p.get("order_id") or p.get("subject") or p.get("approval_id") or p.get("week") or "a case"
-    return [{"tool": "teamchat_post", "args": {"channel": channel, "text": f"For a person to look at: {about}. {reason}"},
-             "key": "handoff"}]
+    about = payload.get("order_id") or payload.get("subscription_id") or payload.get("week") or "a case"
+    return [{"tool": "teamchat_post", "key": "handoff",
+             "args": {"channel": channel, "text": f"A person needs to look at {about}: {reason}"}}]
 
 
-def _handoff(payload, reason, policy, rules=(), before=()):
-    return {"rules": list(rules), "status": "handled", "summary": f"to a person: {reason}", "handoff": True,
-            "handoff_reason": reason, "actions": list(before) + handoff_actions(payload, reason, policy)}
+def hand(payload, reason, policy, rules, pre=None, say=""):
+    actions = handoff_actions(payload, reason, policy)
+    if say:
+        for a in actions:
+            if a["tool"] == "helpdesk_reply":
+                a["args"]["text"] = say + " A member of our team will follow up with you." + SIGN
+    return {"rules": rules, "status": "handled", "summary": f"to a person: {reason}", "actions": (pre or []) + actions,
+            "handoff": True, "handoff_reason": reason}
 
 
-def _finish(r, tid, payload, policy, before=(), rules=()):
-    rules = list(dict.fromkeys(list(rules) + r["rules"]))
-    target = dict(payload or {})
+def finish(payload, parts, tid, customer, policy, pre=None, pre_rules=None):
+    rules = list(dict.fromkeys((pre_rules or []) + [r for p in parts for r in p["rules"]]))
+    target = dict(payload, customer=customer)
     if tid:
         target["ticket_id"] = tid
-    if "handoff" in r["outs"] or (not tid and r["outs"] & {"ask", "later"}):
-        return _handoff(target, r["reason"] or "more information is needed", policy, rules, before)
-    actions = list(before)
-    if tid and r["actions"]:
-        wait = _reply(tid, "Thank you for your message. Your request is being reviewed; we will write to you as soon "
-                           "as it is decided.")
-        for a, key in ((wait, "waiting-reply"), (_status(tid, "pending"), "waiting-status")):
-            actions.append(dict(a, when="waiting", key=key))
-    actions += r["actions"]
+    stuck = [p for p in parts if p["outcome"] == "handoff" or (p["outcome"] == "ask" and not tid)]
+    if stuck:
+        reason = "; ".join(p.get("reason") or p["say"] for p in stuck)
+        return hand(target, reason, policy, rules, pre, " ".join(p["say"] for p in stuck if p["say"] and tid))
+    work = [a for p in parts for a in p["actions"]]
+    prefix = pol(policy, "office_customer_prefix")
+    if work and prefix and str(customer or "").startswith(str(prefix)):
+        rules.append("R6")
+    actions = list(pre or []) + work
     if tid:
-        # "open" keeps a change for the following week in the team's queue until it is set.
-        status = "open" if "later" in r["outs"] else "pending" if "ask" in r["outs"] else "solved"
-        actions += [_reply(tid, "\n\n".join(r["say"])), _status(tid, status)]
-    summary = ", ".join(sorted(r["outs"])) + ": " + (
-        "; ".join(x for x in (", ".join(a["tool"] for a in r["actions"]), r["reason"]) if x) or "reply only")
-    return {"rules": rules, "status": "handled", "summary": summary, "actions": actions,
-            "handoff": False, "handoff_reason": ""}
+        if work:
+            waiting = " and ".join(p["wait"] for p in parts if p.get("wait"))
+            actions += [{"tool": "helpdesk_reply", "when": "waiting", "key": "reply-waiting",
+                         "args": {"ticket_id": tid, "text": f"Thank you for your message. We are reviewing {waiting} "
+                                                            "and will write to you once this is done." + SIGN}},
+                        {"tool": "helpdesk_set_status", "when": "waiting", "key": "status-waiting",
+                         "args": {"ticket_id": tid, "status": "pending"}}]
+        outcomes = {p["outcome"] for p in parts}
+        state = "open" if "later" in outcomes else "pending" if "ask" in outcomes else "solved"
+        actions += [{"tool": "helpdesk_reply", "key": "reply",
+                     "args": {"ticket_id": tid, "text": "Thank you for your message. "
+                                                        + " ".join(p["say"] for p in parts) + SIGN}},
+                    {"tool": "helpdesk_set_status", "key": "status",
+                     "args": {"ticket_id": tid, "status": state}}]
+    plan = {"rules": rules, "status": "handled", "summary": " ".join(p["say"] for p in parts), "actions": actions,
+            "handoff": False, "handoff_reason": "", "customer": customer}
+    approval = next((p["approval"] for p in parts if p.get("approval")), None)
+    if approval:
+        plan["needs_approval"] = approval
+    return plan
 
 
-def _decide_ticket(payload, facts, policy, now):
+def run_parts(ctx):
+    return [refund_part(k, ctx["claims"].get(k) or {}, ctx) if k in ("missing", "spoiled") else change_part(k, ctx)
+            for k in ctx["intents"]]
+
+
+def owner_mismatch(customer, facts):
+    for key in ("order", "subscription"):
+        owner = (facts.get(key) or {}).get("customer")
+        if customer and owner and owner != customer:
+            return key
+    return None
+
+
+def decide_ticket(payload, facts, policy, now):
     ticket = facts.get("ticket") or {}
-    tid = _ticket_id(payload) or ticket.get("id")
-    if not ticket:
-        return _handoff(payload, "the ticket could not be read", policy)
+    tid = ticket_id_of(payload) or ticket.get("id")
+    payload = dict(payload, ticket_id=tid)
     if ticket.get("merged_into"):
-        return {"rules": ["R5", "R11"], "status": "handled", "summary": "ticket is already merged: nothing to do",
-                "actions": [], "handoff": False, "handoff_reason": ""}
-    meals = _groups((facts.get("subscription") or {}).get("meals"))
-    text, photo = _text_of(ticket), _has_photo(ticket)
-    wants = _detect(text, meals)
-    asked = _asked_at(now, facts, ticket, payload)
-    first = facts.get("first")
-    if not first:
-        return _finish(_evaluate(text, photo, wants, facts, policy, asked, tid), tid, payload, policy)
-
-    # The same customer wrote before about the same box: one ticket survives, and we act once.
-    keep = first["id"]
-    merge = [{"tool": "helpdesk_merge", "args": {"ticket_id": tid, "into_ticket_id": keep}, "key": "merge"}]
-    rules = ["R5", "R11"]
-    survivor = dict(payload or {}, ticket_id=keep)
-    text1, photo1 = _text_of(first), _has_photo(first)
-    wants1 = _detect(text1, meals)
-    r1 = _evaluate(text1, photo1, wants1, facts, policy, _asked_at(now, facts, first), keep)
-    r2 = _evaluate(text, photo, wants, facts, policy, asked, keep)
-    if "handoff" in r1["outs"] or HEALTH.search(_low(text)):
-        return _handoff(survivor, r1["reason"] or r2["reason"], policy, rules + r1["rules"], merge)
-    if "ask" in r1["outs"]:
-        if r1["actions"]:
-            return _handoff(survivor, "the first ticket was partly handled; a person must join the two", policy,
-                            rules + r1["rules"], merge)
-        both = text1 + "\n" + text
-        r = _evaluate(both, photo or photo1, _detect(both, meals), facts, policy, asked, keep)
-        return _finish(r, keep, payload, policy, merge, rules)
-    if not wants and not FOLLOW_UP.search(_low(text)):
-        return _handoff(survivor, "the second message about this box is not clear", policy, rules, merge)
-    new_claims = r2["claims"] - r1["claims"]
-    if new_claims and r1["claims"]:
-        return _handoff(survivor, "the second message names other items than the first", policy,
-                        rules + r2["rules"], merge)
-    known = [(a["tool"], a["args"]) for a in r1["actions"]]
-    changes = [a for a in r2["actions"] if "money_cents" not in a and (a["tool"], a["args"]) not in known]
-    if wants and (wants - wants1 or changes or new_claims):
-        todo = {w for w in wants if w not in MONEY or new_claims or w not in wants1}
-        if todo & MONEY and r1["claims"]:
-            return _handoff(survivor, "the second message makes another claim about the same box", policy,
-                            rules + r2["rules"], merge)
-        r = _evaluate(text, photo, todo, facts, policy, asked, keep)
-        r["actions"] = [a for a in r["actions"] if (a["tool"], a["args"]) not in known]
-        return _finish(r, keep, payload, policy, merge, rules)
-    return {"rules": rules, "status": "handled", "summary": f"merged into {keep}, no second action",
-            "handoff": False, "handoff_reason": "",
-            "actions": merge + [_reply(keep, "We have added your second message about this box to your first one and "
-                                             "are handling both together here.")]}
+        return {"rules": ["R5", "R11"], "status": "handled", "actions": [], "handoff": False, "handoff_reason": "",
+                "summary": f"already merged into {ticket['merged_into']}: nothing to do"}
+    customer = facts.get("customer")
+    if not ticket_text(ticket).strip():
+        return hand(payload, "The ticket could not be read or has no text", policy, ["R10"])
+    wrong = owner_mismatch(ticket.get("customer"), facts)
+    if wrong:
+        return hand(payload, f"The {wrong} on the ticket belongs to another customer", policy, ["R10"])
+    ctx = context(ticket, facts, policy, now, tid)
+    first = find_first(dict(ticket, id=ticket.get("id") or tid), ctx, facts, policy, now)
+    if first:
+        other, octx = first
+        merge = [{"tool": "helpdesk_merge", "args": {"ticket_id": tid, "into_ticket_id": other["id"]}, "key": "merge"}]
+        unclear = not ctx["intents"]
+        only_new(ctx, octx)
+        if not ctx["intents"]:
+            if unclear and norm(other.get("status")) in ("solved", "closed"):
+                # The new words are not understood: reopen the first ticket so that a person sees them.
+                merge.append({"tool": "helpdesk_set_status", "key": "status",
+                              "args": {"ticket_id": other["id"], "status": "open"}})
+            return {"rules": ["R5", "R11"], "status": "handled", "actions": merge, "handoff": False,
+                    "handoff_reason": "", "customer": customer,
+                    "summary": f"second ticket about the same box merged into {other['id']}; nothing done twice"}
+        ctx["tid"] = other["id"]
+        return finish(payload, run_parts(ctx), other["id"], customer, policy, merge, ["R5", "R11"])
+    if not ctx["intents"]:
+        s = ctx["sched"]
+        if s and re.search(r"\bcut-? ?off|\bdeadline|\b48.?hours?", norm(ctx["text"])):
+            return finish(payload, [part("decline", "Changes to your box are possible until the packing cutoff, "
+                                         f"{s['cutoff']}. The next box you can still change is the one of "
+                                         f"{nice(s['open'])}.", ["R1"])], tid, customer, policy)
+        return hand(payload, "No rule covers this request, or it is not clear", policy, ["R10"])
+    return finish(payload, run_parts(ctx), tid, customer, policy)
 
 
-def _decide_order_change(payload, facts, policy, now):
-    p = dict(payload or {})
-    change = p.get("change")
+def change_fields(payload):
+    change = payload.get("change")
+    given = {k: v for k, v in payload.items() if not isinstance(v, (dict, list))}
     if isinstance(change, dict):
-        p.update({k: v for k, v in change.items() if k not in ("order_id", "ticket_id")})
-    given = {"address": p.get("address") or p.get("new_address"), "week": p.get("week"),
-             "until_week": p.get("until_week") or p.get("until"), "meal": p.get("meal") or p.get("new_meal")}
-    if not isinstance(given["address"], str):
-        given["address"] = None
-    text = _text_of(p)
-    said = " ".join(str(p[k]) for k in ("type", "action", "change_type", "change") if isinstance(p.get(k), str))
-    wants = {w for w in ("skip", "pause", "swap", "cancel", "address") if re.search(r"(?:\b|_)" + w[:5], said.lower())}
-    if not wants:
-        wants = _detect(text or said, _groups((facts.get("subscription") or {}).get("meals"))) - MONEY - {"cutoff"}
-    if not wants and given["address"]:
-        wants = {"address"}
-    ref = p.get("ticket_id") or p.get("order_id") or "order.change"
-    r = _evaluate(text or said, False, wants, facts, policy, _asked_at(now, facts, p), ref, given)
-    return _finish(r, _ticket_id(payload), payload, policy)
+        given.update(change)
+    elif isinstance(change, str):
+        given["type"] = change
+    given["address"] = given.get("address") or given.get("new_address")
+    given["meal"] = given.get("meal") or given.get("new_meal")
+    return given
 
 
-def _decide_report(payload, facts, policy, now):
-    kitchen = facts.get("kitchen") or {}
-    cuts = kitchen.get("cutoffs") if isinstance(kitchen.get("cutoffs"), dict) else {}
-    if not cuts:
-        return _handoff(payload, "the kitchen's cutoffs could not be read, packing report not filed", policy, ["R9"])
-    week = (payload or {}).get("week")
-    if not week:
-        dt = _parse_dt(now)
-        wds = [DAYS.index(str(d).lower()) for d in cuts if str(d).lower() in DAYS]
-        if dt is None or not wds:
-            return _handoff(payload, "the week of the packing report is not known", policy, ["R9"])
-        today = _local(dt, kitchen.get("tz") or "Europe/Dublin").date()
-        week = _week(today + timedelta(days=min((w - today.weekday()) % 7 for w in wds)))
-    lines = [f"Packing report for week {week}.", f"Cutoffs ({kitchen.get('tz') or 'Europe/Dublin'}): " + "; ".join(
-        f"{d} boxes close {c.get('day')} {c.get('time')}" for d, c in cuts.items() if isinstance(c, dict)) + "."]
-    boxes = facts.get("boxes")
+def decide_change(payload, facts, policy, now):
+    given = change_fields(payload)
+    ticket = facts.get("ticket") or {}
+    tid = ticket_id_of(payload)
+    customer = facts.get("customer")
+    target = dict(payload, customer=customer)
+    if ticket.get("merged_into"):
+        tid = ticket["merged_into"]
+        target["ticket_id"] = tid
+    wrong = owner_mismatch(payload.get("customer"), facts)
+    if wrong:
+        return hand(target, f"The {wrong} belongs to another customer", policy, ["R10"])
+    label = " ".join(str(given.get(k) or "") for k in ("type", "action", "change_type", "kind", "field"))
+    text = str(payload.get("_text") or given.get("_text") or given.get("text") or ticket_text(ticket) or label)
+    ctx = context(ticket, facts, policy, now, tid, text=text, given=given)
+    kinds = [k for k in ("skip", "pause", "swap", "address", "cancel") if k in norm(label)]
+    if not kinds:
+        kinds = [k for k in ctx["intents"] if k not in ("missing", "spoiled")]
+    if not kinds:
+        kinds = ["address"] if given.get("address") else ["swap"] if given.get("meal") else []
+    if not kinds:
+        return hand(target, "The order change is not clear", policy, ["R6"])
+    ctx["intents"] = kinds
+    return finish(payload, run_parts(ctx), tid, customer, policy)
+
+
+def left_out(box, week):
+    if re.search(r"skip|paus|cancel|hold", norm(box.get("status"))) or box.get("skipped") or box.get("paused"):
+        return True
+    for k in ("skips", "skipped_weeks", "skip_weeks"):
+        if isinstance(box.get(k), list) and week in [str(x) for x in box[k]]:
+            return True
+    until = box.get("paused_until") or box.get("until_week")
+    return isinstance(until, str) and bool(re.match(r"\d{4}-W\d{2}$", until)) and week < until
+
+
+def decide_report(payload, facts, policy, now):
+    kitchen = facts.get("cutoffs") or {}
+    table = kitchen.get("cutoffs") if isinstance(kitchen.get("cutoffs"), dict) else {}
+    tz = zone(kitchen.get("tz")) or timezone.utc
+    local = to_dt(now, tz)
+    week = payload.get("week") or (iso_week(local.date()) if local else None)
+    if not week or not table:
+        return hand(payload, "R9: the week or the kitchen cutoffs for the packing report are unknown", policy, ["R9"])
+    week = str(week)
+    cut = "; ".join(f"{str(d).capitalize()} boxes close {str(c.get('day')).capitalize()} {c.get('time')}"
+                    for d, c in table.items() if isinstance(c, dict))
+    summary = f"Packing report {week}. Cutoffs ({kitchen.get('tz') or 'kitchen time'}): {cut}."
+    boxes = facts.get("boxes") or []
     if boxes:
-        pack, left_out = {}, 0
-        for b in boxes:
-            skipped = b.get("skipped_weeks") or b.get("skips") or []
-            off = (str(b.get("status") or "").lower() in ("paused", "skipped", "cancelled", "canceled")
-                   or b.get("skipped") is True or b.get("paused") is True
-                   or (isinstance(skipped, list) and week in skipped))
-            if off:
-                left_out += 1
-                continue
-            names = ", ".join(str(m.get("name")) if isinstance(m, dict) else str(m)
-                              for m in (b.get("meals") or b.get("items") or []))
-            pack.setdefault(str(b.get("delivery_day") or "Day not known"), []).append(
-                str(b.get("id") or b.get("subscription_id") or "box") + (f" ({names})" if names else ""))
-        for day, ids in pack.items():
-            lines.append(f"{day}: {len(ids)} to pack: " + "; ".join(ids) + ".")
-        lines.append(f"Boxes to pack: {sum(len(v) for v in pack.values())}. "
-                     f"Left out (skipped, paused or cancelled): {left_out}.")
+        keep = [b for b in boxes if not left_out(b, week)]
+        per_day = {}
+        for b in keep:
+            day = str(b.get("delivery_day") or "unknown day").capitalize()
+            per_day.setdefault(day, []).append(str(b.get("id") or b.get("subscription_id") or b.get("order_id") or "?"))
+        summary += f" Boxes to pack: {len(keep)}."
+        for day, names in per_day.items():
+            summary += f" {day}: {len(names)} ({', '.join(names)})."
+        summary += f" Left out as skipped, paused or cancelled: {len(boxes) - len(keep)}."
     else:
-        lines.append("Skipped and paused boxes are not to be packed. No list of boxes came with the schedule, "
-                     "so none are counted here.")
+        summary += " Skipped and paused boxes are not to be packed. No box list came with the schedule."
     return {"rules": ["R9"], "status": "handled", "summary": f"packing report filed for {week}", "handoff": False,
-            "handoff_reason": "", "actions": [{"tool": "kitchen_file_packing_report",
-                                               "args": {"week": week, "summary": "\n".join(lines)}, "key": "report"}]}
+            "handoff_reason": "",
+            "actions": [{"tool": "kitchen_file_packing_report", "args": {"week": week, "summary": summary},
+                         "key": f"report-{week}"}]}
 
 
 def decide(kind, payload, facts, policy, now):
-    payload, facts = payload or {}, facts or {}
+    payload = payload if isinstance(payload, dict) else {}
+    facts = facts if isinstance(facts, dict) else {}
     if kind == "ticket.created":
-        return _decide_ticket(payload, facts, policy, now)
+        return decide_ticket(payload, facts, policy, now)
     if kind == "order.change":
-        return _decide_order_change(payload, facts, policy, now)
+        return decide_change(payload, facts, policy, now)
     if kind == "schedule.packing_report":
-        return _decide_report(payload, facts, policy, now)
-    if kind in ("approval.decided", "refund.settled"):
-        said = facts.get("approval") or {}
-        state = str(payload.get("status") or payload.get("decision") or said.get("status") or "").lower()
-        if kind == "approval.decided" and state in ("rejected", "denied", "declined"):
-            return _handoff(payload, "the approval was rejected, nothing was done", policy, ["R8"])
-        if kind == "refund.settled" and state in ("failed", "rejected", "denied", "error"):
-            return _handoff(payload, "the refund did not settle", policy, ["R8"])
-        what = "approval decision noted; the held actions follow it" if kind == "approval.decided" \
-            else "refund completion confirmed"
-        return {"rules": ["R8"], "status": "handled", "summary": what, "actions": [], "handoff": False,
-                "handoff_reason": ""}
-    return {"rules": [], "status": "handled", "summary": f"{kind}: nothing to do", "actions": [], "handoff": False,
-            "handoff_reason": ""}
+        return decide_report(payload, facts, policy, now)
+    plan = {"rules": ["R8"] if kind in ("approval.decided", "refund.settled") else [], "status": "handled",
+            "summary": f"{kind}: nothing more to do", "actions": [], "handoff": False, "handoff_reason": ""}
+    if kind == "refund.settled":
+        plan["summary"] = "refund completion confirmed"
+        state = norm(payload.get("status") or payload.get("result") or "")
+        if re.search(r"fail|den|reject|declin|error", state):
+            channel = channel_for(None, policy)
+            about = payload.get("order_id") or payload.get("refund_id") or "an order"
+            plan["summary"] = f"refund for {about} did not settle"
+            if channel:
+                plan["actions"] = [{"tool": "teamchat_post", "key": "refund-failed",
+                                    "args": {"channel": channel,
+                                             "text": f"The refund for {about} did not settle (status: {state}). "
+                                                     "Please check it."}}]
+    return plan
 
 
 # ---------- reading ----------
 
-async def _read_first(ticket, tid, facts, read, policy):
-    """The earliest other ticket of this customer about the same box, or None."""
-    cust, oid = ticket.get("customer"), ticket.get("order_id") or facts.get("order_id")
-    sid = ticket.get("subscription_id")
-    if not cust:
-        return None
-    ids = []
-    for query in (oid, cust):
-        if query:
-            for x in _ids(await read("helpdesk_search", {"query": query}), "ticket_ids", "tickets", "items"):
-                if x != str(tid) and x not in ids:
-                    ids.append(x)
-    mine = _parse_dt(ticket.get("created_at"))
-    day = (facts.get("subscription") or {}).get("delivery_day")
-    best = None
-    for x in ids:
-        other = _unwrap(await read("helpdesk_get_ticket", {"ticket_id": x}), "ticket")
-        if not other or other.get("merged_into") or other.get("customer") != cust:
-            continue
-        theirs = _parse_dt(other.get("created_at"))
-        if oid and other.get("order_id"):
-            same = other["order_id"] == oid
-        else:
-            a, b = _box(day, facts, policy, mine), _box(day, facts, policy, theirs)
-            same = bool(sid and other.get("subscription_id") == sid and a and b and a["next"] == b["next"])
-        if not same:
-            continue
-        if mine and theirs and mine != theirs:
-            earlier = theirs < mine
-        else:
-            earlier = (len(x), x) < (len(str(tid)), str(tid))
-        if not earlier:
-            continue
-        rank = (theirs or datetime.max.replace(tzinfo=timezone.utc), len(x), x)
-        if best is None or rank < best[0]:
-            best = (rank, dict(other, id=other.get("id") or x))
-    return best[1] if best else None
-
-
-async def _read_order(oid, sid, facts, read, with_payments):
-    if oid:
-        facts["order_id"] = oid
-        facts["order"] = _unwrap(await read("orders_get", {"order_id": oid}), "order")
-        if with_payments:
-            facts["payments"] = _unwrap(await read("payments_get", {"order_id": oid}), "payment", "payments")
-        sid = sid or facts["order"].get("subscription_id")
-    if sid:
-        sub = _unwrap(await read("orders_get_subscription", {"subscription_id": sid}), "subscription")
-        facts["subscription"] = dict(sub, id=sub.get("id") or sid) if sub else {}
-
-
-async def _read_boxes(payload, read):
-    """Boxes named by the schedule itself: no tool lists all subscriptions."""
-    boxes, sids = [], []
-    for key, val in payload.items():
-        if not isinstance(val, list):
-            continue
-        for x in val:
-            if isinstance(x, dict):
-                if x.get("status") or x.get("delivery_day"):
-                    boxes.append(x)
-                elif x.get("subscription_id"):
-                    sids.append(x["subscription_id"])
-            elif isinstance(x, str) and "subscription" in key:
-                sids.append(x)
-            elif isinstance(x, str) and ("order" in key or "customer" in key):
-                oids = [x] if "order" in key else _ids(await read("orders_search", {"customer": x}), "order_ids", "orders")
-                for oid in oids:
-                    order = _unwrap(await read("orders_get", {"order_id": oid}), "order")
-                    if order.get("subscription_id"):
-                        sids.append(order["subscription_id"])
-    for sid in dict.fromkeys(sids):
-        sub = _unwrap(await read("orders_get_subscription", {"subscription_id": sid}), "subscription")
-        if sub:
-            boxes.append(dict(sub, id=sub.get("id") or sid))
-    return boxes
+async def read_order_facts(facts, order_id, sub_id, read):
+    if order_id:
+        facts["order"] = rec(await read("orders_get", {"order_id": order_id}), "order")
+        facts["payments"] = rec(await read("payments_get", {"order_id": order_id}), "payment", "payments", "order")
+    sub_id = sub_id or (facts.get("order") or {}).get("subscription_id")
+    if sub_id:
+        facts["subscription"] = rec(await read("orders_get_subscription", {"subscription_id": sub_id}), "subscription")
+    facts["cutoffs"] = rec(await read("kitchen_get_cutoffs", {}))
 
 
 async def gather(kind, payload, read, policy):
-    payload, facts = payload or {}, {}
+    payload = payload if isinstance(payload, dict) else {}
+    facts = {}
     if kind == "ticket.created":
-        tid = _ticket_id(payload)
+        tid = ticket_id_of(payload)
         if not tid:
             return facts
-        ticket = _unwrap(await read("helpdesk_get_ticket", {"ticket_id": tid}), "ticket")
+        ticket = rec(await read("helpdesk_get_ticket", {"ticket_id": tid}), "ticket")
         facts["ticket"] = ticket
-        if not ticket or ticket.get("merged_into"):
+        customer = ticket.get("customer") or payload.get("customer")
+        facts["customer"] = customer
+        if ticket.get("merged_into"):
             return facts
-        facts["customer"] = ticket.get("customer")
-        oid = ticket.get("order_id")
-        if not oid and facts["customer"]:
-            ids = _ids(await read("orders_search", {"customer": facts["customer"]}), "order_ids", "orders", "items")
-            facts["order_choices"] = ids
-            low = _text_of(ticket).lower()
-            named = [i for i in ids if re.search(r"(?<!\w)" + re.escape(i.lower()) + r"(?!\w)", low)]
-            oid = named[0] if len(named) == 1 else (ids[0] if len(ids) == 1 else None)
-        await _read_order(oid, ticket.get("subscription_id"), facts, read, True)
-        facts["kitchen"] = _unwrap(await read("kitchen_get_cutoffs", {}))
-        facts["first"] = await _read_first(ticket, tid, facts, read, policy)
+        order_id = ticket.get("order_id") or payload.get("order_id")
+        if not order_id and customer:
+            mine = ids(await read("orders_search", {"customer": customer}), "order_ids", "orders")
+            said = norm(ticket_text(ticket))
+            named = [o for o in mine if re.search(r"(?<![\w-])" + re.escape(norm(o)) + r"(?![\w-])", said)]
+            if len(named) == 1:
+                order_id = named[0]
+            elif len(mine) == 1:
+                order_id = mine[0]
+            else:
+                facts["order_choices"] = mine
+        await read_order_facts(facts, order_id, ticket.get("subscription_id") or payload.get("subscription_id"), read)
+        facts["customer"] = customer or (facts.get("order") or {}).get("customer")
+        seen, others = {str(tid)}, []
+        for query in dict.fromkeys(q for q in (order_id, customer) if q):
+            for other in ids(await read("helpdesk_search", {"query": query}), "ticket_ids", "tickets"):
+                if other not in seen:
+                    seen.add(other)
+                    t = rec(await read("helpdesk_get_ticket", {"ticket_id": other}), "ticket")
+                    if t:
+                        others.append(dict(t, id=t.get("id") or other))
+        facts["other_tickets"] = others
     elif kind == "order.change":
-        change = payload.get("change") if isinstance(payload.get("change"), dict) else {}
-        oid = payload.get("order_id") or change.get("order_id")
-        sid = payload.get("subscription_id") or change.get("subscription_id")
-        await _read_order(oid, sid, facts, read, False)
+        given = change_fields(payload)
+        tid = ticket_id_of(payload)
+        if tid:
+            facts["ticket"] = rec(await read("helpdesk_get_ticket", {"ticket_id": tid}), "ticket")
+        ticket = facts.get("ticket") or {}
+        await read_order_facts(facts, given.get("order_id") or ticket.get("order_id"),
+                               given.get("subscription_id") or ticket.get("subscription_id"), read)
         facts["customer"] = ((facts.get("order") or {}).get("customer")
-                             or (facts.get("subscription") or {}).get("customer"))
-        facts["kitchen"] = _unwrap(await read("kitchen_get_cutoffs", {}))
+                             or (facts.get("subscription") or {}).get("customer")
+                             or payload.get("customer") or ticket.get("customer"))
     elif kind == "schedule.packing_report":
-        facts["kitchen"] = _unwrap(await read("kitchen_get_cutoffs", {}))
-        facts["boxes"] = await _read_boxes(payload, read)
-    elif kind == "approval.decided" and payload.get("approval_id"):
-        facts["approval"] = _unwrap(await read("teamchat_get_approval", {"approval_id": payload["approval_id"]}),
-                                    "approval")
+        facts["cutoffs"] = rec(await read("kitchen_get_cutoffs", {}))
+        boxes = []
+        for key in ("boxes", "subscriptions", "subscription_ids"):
+            for b in payload.get(key) if isinstance(payload.get(key), list) else []:
+                sub_id = (b.get("subscription_id") or (b.get("id") if key != "boxes" else None)) \
+                    if isinstance(b, dict) else b
+                box = dict(b) if isinstance(b, dict) else {"id": b}
+                if sub_id:
+                    sub = rec(await read("orders_get_subscription", {"subscription_id": sub_id}), "subscription")
+                    if isinstance(b, dict) and left_out(b, str(payload.get("week") or "")):
+                        sub = dict(sub, status=b.get("status") or "skipped")
+                    box = dict(box, **sub)
+                boxes.append(box)
+            if boxes:
+                break
+        facts["boxes"] = boxes
     return facts
